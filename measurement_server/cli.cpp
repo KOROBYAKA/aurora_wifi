@@ -20,5 +20,5 @@ unique_ptr<cli_args> parse_args(int argc, char** argv){
         ->required();
 
     app.parse(argc, argv);
-    args;
+    return args;
 };

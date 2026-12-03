@@ -1,4 +1,3 @@
-#include <string>
 #include <CLI/CLI.hpp>
 #include <memory>
 #include <cstdint>
