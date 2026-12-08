@@ -1,15 +1,15 @@
-# Measurement Protocol v1
+# Measurement Protocol v2
 
-Status: Draft — aligned with the portable STA implementation.
+Status: Draft — v2 specification.
 
-The wire format and STA behavior below match `protocol/protocol.h`, `protocol/protocol.c` and `protocol/client.c`. Server behavior and firmware integration are specified requirements, not a statement that those components have been implemented or verified.
+This revision extends v1 with an explicit STA tag in `TEST_DATA` and IPv4-based measurement output. All other message layouts and protocol behavior are unchanged. Implementation conformance and integration testing must be verified separately.
 
 ## 1. Transport and parameters
 
 | Parameter | Value |
 |---|---|
 | Transport | UDP/IPv4 |
-| Protocol version | 1 |
+| Protocol version | 2 |
 | Server UDP port | 8080 |
 | STA UDP port | 5050 |
 | Framing | One message per UDP datagram |
@@ -21,7 +21,7 @@ The wire format and STA behavior below match `protocol/protocol.h`, `protocol/pr
 | Start lead time | 5 s (provisional server default) |
 | RX grace period | 2 s (provisional server default) |
 
-Control messages use unicast, except `REINIT`, which may be broadcast. PTP uses an independent transport. One server run and one STA initialization correspond to one experiment. A new experiment requires `REINIT` or fresh initialization.
+Control messages use unicast, except `REINIT`, which may be broadcast. PTP uses an independent transport. One server run and one STA initialization correspond to one experiment. A new experiment requires `REINIT` or fresh initialization. Version 2 is not wire-compatible with version 1; endpoints must use the same protocol version. No backward compatibility is required.
 
 ## 2. Common header and message types
 
@@ -29,7 +29,7 @@ All offsets are relative to the beginning of the UDP payload. No implicit alignm
 
 | Offset (B) | Field | Type | Size (B) | Value |
 |---:|---|---|---:|---|
-| 0 | `version` | u8 | 1 | 1 |
+| 0 | `version` | u8 | 1 | 2 |
 | 1 | `msg_type` | u8 | 1 | Message ID |
 
 Common header size: 2 B.
@@ -40,11 +40,13 @@ Common header size: 2 B.
 | 0x02 | `ACK` | Bidirectional | 3 | No |
 | 0x04 | `PTP_SYNC_DONE` | STA → Server | 2 | Yes |
 | 0x06 | `START_TEST` | Server → STA | 16 | Yes |
-| 0x08 | `TEST_DATA` | STA → Server | 16 + L | No |
+| 0x08 | `TEST_DATA` | STA → Server | 17 + L | No |
 | 0x09 | `TEST_DONE` | STA → Server | 18 | Yes |
 | 0x0C | `REINIT` | Server → STA | 2 | No |
 
 L is the number of padding bytes in `TEST_DATA`. All unlisted IDs, including 0x0A, are reserved.
+
+![Protocol v2 message layouts](protocol_message_layouts.png)
 
 ## 3. Message formats
 
@@ -69,7 +71,7 @@ Total size: 3 B. The permitted values of `acked_type` are 0x01, 0x04, 0x06 and 0
 | 2 | `start_time_ns` | i64 | 8 | Absolute start time in the server `CLOCK_REALTIME` domain; Unix epoch ns |
 | 10 | `duration_s` | u16 | 2 | Test duration, 1–65535 seconds |
 | 12 | `packet_rate_hz` | u16 | 2 | Generated packets per second per STA, 1–65535 |
-| 14 | `packet_size_bytes` | u16 | 2 | Maximum complete TEST_DATA UDP payload, 16–65507 B |
+| 14 | `packet_size_bytes` | u16 | 2 | Maximum complete TEST_DATA UDP payload, 17–65507 B |
 
 Total size: 16 B. The platform may impose smaller packet-size or rate limits. Fixed-size tests use the configured payload size for every packet. The server assigns the same absolute start time to all participating STAs.
 
@@ -82,14 +84,16 @@ Total size: 16 B. The platform may impose smaller packet-size or rate limits. Fi
 | 2 | `length` | u16 | 2 |
 | 4 | `seq_id` | u32 | 4 |
 | 8 | `tx_timestamp_ns` | i64 | 8 |
-| 16 | `padding` | byte array | L |
+| 16 | `sta_tag` | u8 | 1 |
+| 17 | `padding` | byte array | L |
 
-Fixed header size: 16 B. Total size: `16 + length`.
+Fixed header size: 17 B. Total size: `17 + length`.
 
-- `length` counts padding bytes only; valid range: 0–65491.
+- `length` counts padding bytes only; valid range: 0–65490. For fixed-size tests, `length = packet_size_bytes - 17`.
 - `seq_id` begins at zero for each STA/test and increments for every generated packet, including failed local submissions. No wraparound within a test.
 - `tx_timestamp_ns` is the PTP-synchronized Unix epoch timestamp, sampled immediately before local UDP submission, in the same time domain as `start_time_ns`.
-- Padding bytes must all be zero. The actual datagram size must equal `16 + length` and must not exceed the configured packet size or the UDP/IPv4 payload limit.
+- `sta_tag` is experiment metadata: 0x00 identifies untagged traffic; 0x01–0xFF identify tagged traffic. The packet generator uses the configured tag for every packet from a STA in the experiment. Tag assignment and uniqueness are the responsibility of the experiment configuration, not the protocol. Tags do not replace IPv4-based station identification; the protocol does not interpret tags, enforce uniqueness or reject any u8 tag value.
+- Padding bytes must all be zero. The actual datagram size must equal `17 + length` and must not exceed the configured packet size or the UDP/IPv4 payload limit.
 
 No application-level ACK or retransmission.
 
@@ -234,7 +238,7 @@ Unsupported configurations are ignored. Critical local service failures, partial
 
 ## 10. Validation
 
-The wire decoder rejects unsupported versions, reserved message IDs, incorrect datagram lengths, invalid field values and nonzero TEST_DATA padding. The adapter discards socket-truncated datagrams before decoding. The STA accepts decoded control messages only from the configured server IPv4 address and source port 8080, including broadcast REINIT. The server expects STA source port 5050 and identifies STAs by source IPv4 address.
+The wire decoder rejects unsupported versions, reserved message IDs, incorrect datagram lengths, invalid field values and nonzero TEST_DATA padding. The adapter discards socket-truncated datagrams before decoding. The STA accepts decoded control messages only from the configured server IPv4 address and source port 8080, including broadcast REINIT. The server expects STA source port 5050 and identifies STAs by source IPv4 address. All `sta_tag` values are valid; version 1 datagrams are rejected.
 
 Wire decoding does not verify message direction, source, FSM state, clock validity or platform resource limits; these are checked at the relevant endpoint.
 
@@ -242,13 +246,29 @@ Wire decoding does not verify message direction, source, FSM state, clock validi
 
 | Field | Source |
 |---|---|
-| STA identity | Source IPv4 address mapped to server registry |
+| STA identity (`src_ipv4`) | Registered station source IPv4 address, in host byte order |
+| STA tag (`sta_tag`) | `TEST_DATA.sta_tag` |
 | Sequence ID | `TEST_DATA.seq_id` |
 | TX timestamp | `TEST_DATA.tx_timestamp_ns` |
 | RX timestamp | Kernel ancillary data (`SO_TIMESTAMPNS`) |
 | Packet size | Actual UDP payload length |
 | Generated | `TEST_DONE.generated` |
 | Submitted | `TEST_DONE.submitted` |
+
+For each accepted `TEST_DATA`, the Protocol Server passes the following record to the Controller through the existing `submit_measurement()` callback:
+
+```c
+typedef struct {
+    uint32_t src_ipv4;
+    uint8_t sta_tag;
+    uint32_t seq_id;
+    int64_t tx_timestamp_ns;
+    int64_t rx_timestamp_ns;
+    uint16_t packet_size_bytes;
+} server_measurement_t;
+```
+
+The station registry and measurement records do not contain a separate internal STA ID. Registry lookup and association of final reports with measurements use IPv4 addresses (`server_sta_t.endpoint.ipv4`). The Controller owns the allocated registry storage; the Protocol Server manages its contents. Callback signatures and registry lifetime requirements are unchanged. The Controller must copy each measurement before the callback returns if it is retained or queued. Raw padding is not forwarded. Final counters are delivered separately through the existing `experiment_finished()` callback; missing reports remain distinguishable from zero counters. The Logger may assign display names or group records by tag, but packet counts and station identity remain keyed by IPv4.
 
 Compute signed one-way software-timestamp latency:
 
