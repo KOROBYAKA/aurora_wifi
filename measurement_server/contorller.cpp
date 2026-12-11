@@ -3,7 +3,9 @@
 #include <netinet/in.h>
 #include <vector>
 #include <memory>
+#include <utility>
 
+using namespace std;
 
 /*class Controller{
     public:
@@ -17,7 +19,6 @@
 //Instaniatin Controller object
 Controller::Controller(int sta_expected, int sock_fd)
     : sta_expected(sta_expected), sock_fd(sock_fd) {
-    Controller_State state = INIT;
     vector<unique_ptr<sta_control>> sta_v (0);
     sta_registered = 0;
 }
@@ -31,18 +32,43 @@ void Controller::register_sta(in_addr node_ip){
     node->esp_num = n;
     node->sta_ip = node_ip;
 
-    this->sta_v.push_back(node);
+    this->sta_v.push_back(move(node));
 }
 
 void Controller::set_sta_state(unique_ptr<sta_control>& sta, STA_state state){
     if (!sta_set_status(sta, state)) {
         //!TODO
-        //! Debug msg
+        //!Debug msg
     }
 }
 
 void Controller::run_test(){
+    switch (this->state) {
+        case Controller_State::INIT:
+            if (this->sta_expected > 0){
+                this->state = WAITING_FOR_ALL_STA;
+            }
+            else{
+                this->state = TEST_END;
+            }
+            break;
 
+        case Controller_State::WAITING_FOR_ALL_STA:
 
-
+            break;
+        case Controller_State::WAITING_FOR_SYNC:
+            break;
+        case Controller_State::CONFIGURING:
+            break;
+        case Controller_State::ARMED:
+            break;
+        case Controller_State::TEST_RUNNING:
+            break;
+        case Controller_State::TEST_FINALIZING:
+            break;
+        case Controller_State::TEST_END:
+            break;
+        case Controller_State::TEST_ERROR:
+            break;
+    }
 }
