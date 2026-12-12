@@ -1,36 +1,64 @@
-#include "sta_control.hpp"
+#ifndef AURORA_MEASUREMENT_CONTROLLER_HPP
+#define AURORA_MEASUREMENT_CONTROLLER_HPP
+
+#include "logger.hpp"
+
+#include <array>
 #include <cstdint>
+#include <exception>
+#include <optional>
+#include <string>
+#include <thread>
 #include <vector>
-#include <netinet/in.h>
 
-using namespace std;
-
-enum Controller_State{
-    INIT,
-    WAITING_FOR_ALL_STA,
-    WAITING_FOR_SYNC,
-    CONFIGURING,
-    ARMED,
-    TEST_RUNNING,
-    TEST_FINALIZING,
-    TEST_END,
-    TEST_ERROR
+struct ControllerConfig {
+    server_config_t protocol_config;
+    std::string output_path;
+    OutputFormat output_format;
 };
 
+class Controller {
+public:
+    explicit Controller(ControllerConfig config);
+    Controller(const Controller&) = delete;
+    Controller& operator=(const Controller&) = delete;
+    Controller(Controller&&) = delete;
+    Controller& operator=(Controller&&) = delete;
 
-class Controller{
-    public:
-    Controller(int sta_expected, int sock_fd);
-    bool start_controller();
-    private:
-    void register_sta(in_addr node_ip);
-    void set_sta_state(unique_ptr<sta_control>& sta, STA_state state);
-    void run_test();
+    void work_loop();
 
+private:
+    void init_socket();
+    void init_protocol();
+    void handle_rx();
+    void handle_timers();
+    int get_poll_timeout() const;
+    void dispatch(const server_event_t& event);
+    void check_protocol_status(server_status_t status, const char* operation) const;
+    void start_logger();
+    void shutdown();
+    void remember_callback_error() noexcept;
 
-    Controller_State state = INIT;
-    vector<unique_ptr<sta_control>> sta_v;
-    uint16_t sta_expected;
-    uint16_t sta_registered = 0;
-    int sock_fd;
+    static bool send_unicast(void*, server_endpoint_t, const uint8_t*, size_t) noexcept;
+    static bool send_broadcast(void*, uint16_t, const uint8_t*, size_t) noexcept;
+    static uint64_t monotonic_now_ns(void*) noexcept;
+    static bool realtime_now_ns(void*, int64_t*) noexcept;
+    static bool timer_arm(void*, server_timer_t, uint64_t) noexcept;
+    static void timer_cancel(void*, server_timer_t) noexcept;
+    static void submit_measurement(void*, const server_measurement_t*) noexcept;
+    static void experiment_finished(void*, const server_sta_t*, size_t) noexcept;
+
+    const ControllerConfig config;
+    int socket_fd = -1;
+    server_t server{};
+    std::vector<server_sta_t> stations;
+    std::array<std::optional<std::uint64_t>, 3> timers{};
+    LoggerQueue msg_q;
+    std::thread logger_thread;
+    std::exception_ptr logger_error;
+    std::exception_ptr callback_error;
+    bool finished = false;
+    bool used = false;
 };
+
+#endif

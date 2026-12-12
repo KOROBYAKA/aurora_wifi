@@ -1,12 +1,19 @@
-#include <CLI/CLI.hpp>
-#include <memory>
-#include <cstdint>
+#ifndef AURORA_MEASUREMENT_CLI_HPP
+#define AURORA_MEASUREMENT_CLI_HPP
+
+#include <string>
+
+#include "../protocol/server.h"
+
+namespace CLI {
+class App;
+}
 
 struct cli_args {
-    uint16_t sta_num;
-    uint16_t test_duration_s;
-    uint16_t packet_rate_hz;
-    uint16_t payload_size_bytes;
+    server_config_t protocol_config;
+    std::string output_path;
 };
 
-std::unique_ptr<cli_args> parse_args(int argc, char** argv);
+cli_args parse_args(CLI::App& app, int argc, char** argv);
+
+#endif
