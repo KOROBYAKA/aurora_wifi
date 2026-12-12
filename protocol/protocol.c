@@ -107,6 +107,7 @@ size_t protocol_encode(const protocol_message_t *message, uint8_t *buffer,
         write_be(buffer + 2, 2, data->length);
         write_be(buffer + 4, 4, data->seq_id);
         write_be(buffer + 8, 8, (uint64_t)data->tx_timestamp_ns);
+        buffer[16] = data->sta_tag;
         memset(buffer + size, 0, data->length);
         size += data->length;
         break;
@@ -180,7 +181,8 @@ bool protocol_decode(const uint8_t *buffer, size_t length,
         decoded.body.test_data = (protocol_test_data_t){
             .length = padding,
             .seq_id = (uint32_t)read_be(buffer + 4, 4),
-            .tx_timestamp_ns = read_i64(buffer + 8)
+            .tx_timestamp_ns = read_i64(buffer + 8),
+            .sta_tag = buffer[16]
         };
         break;
     }

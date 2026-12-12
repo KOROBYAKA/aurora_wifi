@@ -197,7 +197,7 @@ static void register_station(server_t *server, server_endpoint_t source, server_
             return;
         }
         sta = &server->stations[server->sta_count];
-        *sta = (server_sta_t){ .id = server->sta_count, .endpoint = source, .registered = true };
+        *sta = (server_sta_t){ .endpoint = source, .registered = true };
         if (++server->sta_count == server->config.expected_sta_count) {
             server->state = SERVER_WAITING_FOR_SYNC;
         }
@@ -252,7 +252,8 @@ static void handle_data(server_t *server, const server_sta_t *sta, const server_
     }
 
     const server_measurement_t measurement = {
-        .sta_id = sta->id,
+        .src_ipv4 = sta->endpoint.ipv4,
+        .sta_tag = data->sta_tag,
         .seq_id = data->seq_id,
         .tx_timestamp_ns = data->tx_timestamp_ns,
         .rx_timestamp_ns = rx,

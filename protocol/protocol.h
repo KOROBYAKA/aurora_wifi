@@ -10,13 +10,13 @@ extern "C" {
 #endif
 
 enum {
-    PROTOCOL_VERSION = 1,
+    PROTOCOL_VERSION = 2,
     PROTOCOL_SERVER_PORT = 8080,
     PROTOCOL_STA_PORT = 5050,
     PROTOCOL_HEADER_SIZE = 2,
     PROTOCOL_ACK_SIZE = 3,
     PROTOCOL_START_TEST_SIZE = 16,
-    PROTOCOL_TEST_DATA_HEADER_SIZE = 16,
+    PROTOCOL_TEST_DATA_HEADER_SIZE = 17,
     PROTOCOL_TEST_DONE_SIZE = 18,
     PROTOCOL_MAX_UDP_PAYLOAD = 65507
 };
@@ -42,6 +42,7 @@ typedef struct {
     uint16_t length; /* Zero padding bytes, excluding the fixed header. */
     uint32_t seq_id;
     int64_t tx_timestamp_ns;
+    uint8_t sta_tag; /* Measurement metadata, not station identity. */
 } protocol_test_data_t;
 
 typedef struct {

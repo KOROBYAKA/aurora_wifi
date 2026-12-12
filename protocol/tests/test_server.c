@@ -18,7 +18,7 @@
 #define REAL_CUTOFF (REAL_START + (int64_t)(DURATION * SECOND + GRACE))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
-enum { DURATION = 2, RATE = 73, PACKET_SIZE = 64, DATA_HEADER = 16 };
+enum { DURATION = 2, RATE = 73, PACKET_SIZE = 64, DATA_HEADER = 17 };
 
 static const server_endpoint_t a = { UINT32_C(0xc0000201), 5050 };
 static const server_endpoint_t b = { UINT32_C(0xc0000202), 5050 };
@@ -83,7 +83,7 @@ static bool send_unicast(void *context, server_endpoint_t to, const uint8_t *byt
 static bool send_broadcast(void *context, uint16_t port, const uint8_t *bytes, size_t size)
 {
     mock_t *m = context;
-    const uint8_t reinit[] = { PROTOCOL_VERSION, PROTOCOL_REINIT };
+    const uint8_t reinit[] = { 2, PROTOCOL_REINIT };
     CHECK(++m->broadcast_count == 1);
     CHECK(port == 5050 && bytes && size == sizeof(reinit));
     CHECK(memcmp(bytes, reinit, size) == 0);
@@ -203,21 +203,22 @@ static void report(fixture_t *f, server_endpoint_t from, uint64_t generated, uin
 }
 
 static void data(fixture_t *f, server_endpoint_t from, uint16_t padding, size_t size,
-                 int64_t rx, uint32_t seq)
+                 int64_t rx, uint32_t seq, uint8_t tag)
 {
     size_t sends = f->mock.tx_count;
     receive(f, from, (protocol_message_t){ .type = PROTOCOL_TEST_DATA,
-                                         .body.test_data = { padding, seq, REAL_START } },
+                                         .body.test_data = { padding, seq, REAL_START, tag } },
             size, rx);
     CHECK(f->mock.tx_count == sends);
 }
 
-static void expect_measurement(const fixture_t *f, size_t count, size_t id, uint32_t seq,
-                               int64_t rx, size_t size)
+static void expect_measurement(const fixture_t *f, size_t count, uint32_t ipv4, uint8_t tag,
+                               uint32_t seq, int64_t rx, size_t size)
 {
     CHECK(f->mock.measurement_count == count);
     const server_measurement_t *m = &f->mock.measurement;
-    CHECK(m->sta_id == id && m->seq_id == seq && m->packet_size_bytes == size);
+    CHECK(m->src_ipv4 == ipv4 && m->sta_tag == tag);
+    CHECK(m->seq_id == seq && m->packet_size_bytes == size);
     CHECK(m->tx_timestamp_ns == REAL_START && m->rx_timestamp_ns == rx);
 }
 
@@ -226,7 +227,7 @@ static void expect_ack(const fixture_t *f, size_t at, server_endpoint_t to,
 {
     CHECK(at < f->mock.tx_count);
     const tx_t *tx = &f->mock.tx[at];
-    const uint8_t expected[] = { PROTOCOL_VERSION, PROTOCOL_ACK, (uint8_t)type };
+    const uint8_t expected[] = { 2, PROTOCOL_ACK, (uint8_t)type };
     CHECK(same_endpoint(tx->to, to) && tx->size == sizeof(expected));
     CHECK(memcmp(tx->bytes, expected, sizeof(expected)) == 0);
 }
@@ -282,10 +283,10 @@ static void expect_retries(const fixture_t *f, size_t at, const tx_t *originals,
     }
 }
 
-static void expect_result(const server_sta_t *sta, size_t id, server_endpoint_t endpoint,
+static void expect_result(const server_sta_t *sta, server_endpoint_t endpoint,
                           bool acked, bool has_report, uint64_t generated, uint64_t submitted)
 {
-    CHECK(sta->id == id && same_endpoint(sta->endpoint, endpoint));
+    CHECK(same_endpoint(sta->endpoint, endpoint));
     CHECK(sta->registered && sta->synchronized && sta->start_acked == acked);
     CHECK(sta->has_report == has_report);
     if (has_report) {
@@ -302,7 +303,7 @@ static void expect_finished_silence(fixture_t *f)
     control(f, unknown, PROTOCOL_REG_REQ);
     report(f, a, 9, 6);
     ack(f, a, PROTOCOL_START_TEST);
-    data(f, a, 0, DATA_HEADER, REAL_CUTOFF - 1, 99);
+    data(f, a, 0, DATA_HEADER, REAL_CUTOFF - 1, 99, 0);
     dispatch(f, (server_event_t){ .type = SERVER_EVENT_RETRY_TIMEOUT });
     dispatch(f, (server_event_t){ .type = SERVER_EVENT_START_TIME_REACHED });
     dispatch(f, (server_event_t){ .type = SERVER_EVENT_RX_CUTOFF });
@@ -322,7 +323,8 @@ static void test_one_sta(bool ack_before_start)
     register_sta(&f, a);
     CHECK(server_get_state(&f.server) == SERVER_WAITING_FOR_SYNC);
     const server_sta_t *sta = registry(&f, 1);
-    CHECK(sta->id == 0 && !sta->synchronized && !sta->start_acked && !sta->has_report);
+    CHECK(sta->registered && same_endpoint(sta->endpoint, a));
+    CHECK(!sta->synchronized && !sta->start_acked && !sta->has_report);
     ack(&f, a, PROTOCOL_START_TEST);
     report(&f, a, 0, 0);
     CHECK(f.mock.tx_count == 1 && !sta->start_acked && !sta->has_report);
@@ -341,7 +343,7 @@ static void test_one_sta(bool ack_before_start)
         CHECK(f.mock.deadline[SERVER_TIMER_RETRY] == 0);
     }
     report(&f, a, 9, 6);
-    data(&f, a, 0, DATA_HEADER, REAL_START, 10);
+    data(&f, a, 0, DATA_HEADER, REAL_START, 10, 0);
     CHECK(!sta->has_report && f.mock.measurement_count == 0 && f.mock.tx_count == at);
 
     f.mock.mono_ns = MONO_START;
@@ -355,16 +357,17 @@ static void test_one_sta(bool ack_before_start)
     ack(&f, a, PROTOCOL_START_TEST);
     CHECK(f.mock.tx_count == at);
 
-    data(&f, unknown, 0, DATA_HEADER, REAL_START, 11);
-    data(&f, wrong_port, 0, DATA_HEADER, REAL_START, 11);
-    data(&f, a, 1, DATA_HEADER, REAL_START, 11);
-    data(&f, a, 0, DATA_HEADER + 1, REAL_START, 11);
-    data(&f, a, PACKET_SIZE + 1 - DATA_HEADER, PACKET_SIZE + 1, REAL_START, 11);
-    data(&f, a, 0, DATA_HEADER, REAL_START - 1, 11);
-    data(&f, a, 0, DATA_HEADER, REAL_CUTOFF, 11);
+    data(&f, unknown, 0, DATA_HEADER, REAL_START, 11, 0);
+    data(&f, wrong_port, 0, DATA_HEADER, REAL_START, 11, 0xff);
+    data(&f, a, 1, DATA_HEADER, REAL_START, 11, 0);
+    data(&f, a, 0, DATA_HEADER - 1, REAL_START, 11, 0);
+    data(&f, a, 0, DATA_HEADER + 1, REAL_START, 11, 0);
+    data(&f, a, PACKET_SIZE + 1 - DATA_HEADER, PACKET_SIZE + 1, REAL_START, 11, 0);
+    data(&f, a, 0, DATA_HEADER, REAL_START - 1, 11, 0);
+    data(&f, a, 0, DATA_HEADER, REAL_CUTOFF, 11, 0);
     CHECK(f.mock.measurement_count == 0);
-    data(&f, a, 0, DATA_HEADER, REAL_START, 12);
-    expect_measurement(&f, 1, 0, 12, REAL_START, DATA_HEADER);
+    data(&f, a, 0, DATA_HEADER, REAL_START, 12, 0);
+    expect_measurement(&f, 1, a.ipv4, 0, 12, REAL_START, DATA_HEADER);
 
     f.mock.mono_ns = MONO_END;
     report(&f, unknown, 9, 6);
@@ -379,22 +382,22 @@ static void test_one_sta(bool ack_before_start)
     CHECK(f.mock.tx_count == at + 2 && f.mock.finish_count == 0);
     expect_ack(&f, at, a, PROTOCOL_TEST_DONE);
     expect_ack(&f, at + 1, a, PROTOCOL_TEST_DONE);
-    expect_result(sta, 0, a, true, true, 9, 6);
+    expect_result(sta, a, true, true, 9, 6);
 
     f.mock.mono_ns = MONO_CUTOFF - 1;
-    data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, REAL_CUTOFF - 1, 13);
-    expect_measurement(&f, 2, 0, 13, REAL_CUTOFF - 1, PACKET_SIZE);
+    data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, REAL_CUTOFF - 1, 13, 0xff);
+    expect_measurement(&f, 2, a.ipv4, 0xff, 13, REAL_CUTOFF - 1, PACKET_SIZE);
     CHECK(f.mock.finish_count == 0);
     f.mock.mono_ns = MONO_CUTOFF;
     if (ack_before_start) {
         /* An in-window RX timestamp cannot rescue dispatch at cutoff. */
-        data(&f, a, 0, DATA_HEADER, REAL_CUTOFF - 1, 14);
+        data(&f, a, 0, DATA_HEADER, REAL_CUTOFF - 1, 14, 0xff);
         CHECK(f.mock.measurement_count == 2);
     } else {
         timeout(&f, SERVER_TIMER_RX_CUTOFF, SERVER_EVENT_RX_CUTOFF);
     }
     CHECK(f.mock.result_count == 1);
-    expect_result(&f.mock.results[0], 0, a, true, true, 9, 6);
+    expect_result(&f.mock.results[0], a, true, true, 9, 6);
     expect_finished_silence(&f);
 }
 
@@ -420,10 +423,11 @@ static void test_multiple_sta_complete(void)
     ++f.mock.mono_ns;
     timeout(&f, SERVER_TIMER_START, SERVER_EVENT_START_TIME_REACHED);
     CHECK(server_get_state(&f.server) == SERVER_RUNNING);
-    data(&f, a, 0, DATA_HEADER, REAL_START, 0);
-    expect_measurement(&f, 1, 0, 0, REAL_START, DATA_HEADER);
-    data(&f, b, 1, DATA_HEADER + 1, REAL_START, 0);
-    expect_measurement(&f, 2, 1, 0, REAL_START, DATA_HEADER + 1);
+    const uint8_t shared_tag = 0x01;
+    data(&f, a, 0, DATA_HEADER, REAL_START, 0, shared_tag);
+    expect_measurement(&f, 1, a.ipv4, shared_tag, 0, REAL_START, DATA_HEADER);
+    data(&f, b, 0, DATA_HEADER, REAL_START, 0, shared_tag);
+    expect_measurement(&f, 2, b.ipv4, shared_tag, 0, REAL_START, DATA_HEADER);
 
     f.mock.mono_ns = MONO_END;
     const size_t at = f.mock.tx_count;
@@ -437,8 +441,8 @@ static void test_multiple_sta_complete(void)
     f.mock.mono_ns = MONO_CUTOFF;
     timeout(&f, SERVER_TIMER_RX_CUTOFF, SERVER_EVENT_RX_CUTOFF);
     CHECK(f.mock.result_count == 2);
-    expect_result(&f.mock.results[0], 0, a, true, true, 2, 1);
-    expect_result(&f.mock.results[1], 1, b, true, true, 1, 1);
+    expect_result(&f.mock.results[0], a, true, true, 2, 1);
+    expect_result(&f.mock.results[1], b, true, true, 1, 1);
     expect_finished_silence(&f);
 }
 
@@ -473,19 +477,19 @@ static void test_multiple_sta(void)
     f.mock.start_send_step_ns = SEND_STEP;
     f.mock.fail_start_send = true;
     const tx_t *initial = &f.mock.tx[configure(&f, order[2], 3)];
-    const tx_t *by_id[3] = { 0 };
+    const tx_t *by_endpoint[3] = { 0 };
     for (size_t i = 0; i < ARRAY_SIZE(order); ++i) {
-        CHECK(stations[i].id == i && same_endpoint(stations[i].endpoint, order[i]));
+        CHECK(same_endpoint(stations[i].endpoint, order[i]));
         CHECK(stations[i].registered && stations[i].synchronized && stations[i].start_pending);
         for (size_t j = 0; j < ARRAY_SIZE(order); ++j) {
             if (same_endpoint(initial[j].to, order[i])) {
-                CHECK(!by_id[i]);
-                by_id[i] = &initial[j];
+                CHECK(!by_endpoint[i]);
+                by_endpoint[i] = &initial[j];
             }
         }
-        CHECK(by_id[i]);
-        expect_start(by_id[i], order[i]);
-        CHECK(memcmp(initial[0].bytes, by_id[i]->bytes, PROTOCOL_START_TEST_SIZE) == 0);
+        CHECK(by_endpoint[i]);
+        expect_start(by_endpoint[i], order[i]);
+        CHECK(memcmp(initial[0].bytes, by_endpoint[i]->bytes, PROTOCOL_START_TEST_SIZE) == 0);
     }
     f.mock.start_send_step_ns = 0;
     at = f.mock.tx_count;
@@ -515,7 +519,7 @@ static void test_multiple_sta(void)
     report(&f, order[0], 0, 0); /* No configuration ACK or data from this STA yet. */
     CHECK(f.mock.tx_count == at + 1 && f.mock.measurement_count == 0);
     expect_ack(&f, at, order[0], PROTOCOL_TEST_DONE);
-    expect_result(&stations[0], 0, order[0], false, true, 0, 0);
+    expect_result(&stations[0], order[0], false, true, 0, 0);
     ack(&f, order[0], PROTOCOL_START_TEST);
     ack(&f, order[1], PROTOCOL_START_TEST);
     CHECK(f.mock.tx_count == at + 1 && server_get_state(&f.server) == SERVER_CONFIGURING);
@@ -524,7 +528,7 @@ static void test_multiple_sta(void)
     f.mock.mono_ns = MONO_START + RETRY;
     at = f.mock.tx_count;
     timeout(&f, SERVER_TIMER_RETRY, SERVER_EVENT_RETRY_TIMEOUT);
-    expect_retries(&f, at, by_id[2], 1);
+    expect_retries(&f, at, by_endpoint[2], 1);
     CHECK(f.mock.deadline[SERVER_TIMER_RETRY] == 0); /* Next retry would equal cutoff. */
     register_sta(&f, order[0]);
     at = f.mock.tx_count;
@@ -535,19 +539,19 @@ static void test_multiple_sta(void)
     expect_ack(&f, at + 1, order[1], PROTOCOL_TEST_DONE);
 
     f.mock.mono_ns = MONO_CUTOFF - 1;
-    data(&f, order[2], 1, DATA_HEADER + 1, REAL_CUTOFF - 1, 20);
-    expect_measurement(&f, 1, 2, 20, REAL_CUTOFF - 1, DATA_HEADER + 1);
-    data(&f, order[1], 1, DATA_HEADER + 1, REAL_CUTOFF - 1, 21);
-    expect_measurement(&f, 2, 1, 21, REAL_CUTOFF - 1, DATA_HEADER + 1);
+    data(&f, order[2], 1, DATA_HEADER + 1, REAL_CUTOFF - 1, 20, 0x80);
+    expect_measurement(&f, 1, order[2].ipv4, 0x80, 20, REAL_CUTOFF - 1, DATA_HEADER + 1);
+    data(&f, order[1], 1, DATA_HEADER + 1, REAL_CUTOFF - 1, 21, 0x01);
+    expect_measurement(&f, 2, order[1].ipv4, 0x01, 21, REAL_CUTOFF - 1, DATA_HEADER + 1);
     CHECK(server_get_state(&f.server) == SERVER_CONFIGURING && f.mock.finish_count == 0);
 
     f.mock.mono_ns = MONO_CUTOFF;
     at = f.mock.tx_count;
     ack(&f, order[2], PROTOCOL_START_TEST); /* Too late, even before the cutoff event. */
     CHECK(f.mock.tx_count == at && f.mock.result_count == 3);
-    expect_result(&f.mock.results[0], 0, order[0], true, true, 0, 0);
-    expect_result(&f.mock.results[1], 1, order[1], true, true, 9, 6);
-    expect_result(&f.mock.results[2], 2, order[2], false, false, 0, 0);
+    expect_result(&f.mock.results[0], order[0], true, true, 0, 0);
+    expect_result(&f.mock.results[1], order[1], true, true, 9, 6);
+    expect_result(&f.mock.results[2], order[2], false, false, 0, 0);
     expect_finished_silence(&f);
 }
 

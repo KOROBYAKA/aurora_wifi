@@ -39,7 +39,7 @@ typedef struct {
 } server_endpoint_t;
 
 typedef struct {
-    size_t id; /* Stable zero-based ID for this experiment. */
+
     server_endpoint_t endpoint;
     bool registered;
     bool synchronized;
@@ -51,7 +51,8 @@ typedef struct {
 } server_sta_t;
 
 typedef struct {
-    size_t sta_id;
+    uint32_t src_ipv4; /* Host order. */
+    uint8_t sta_tag;
     uint32_t seq_id;
     int64_t tx_timestamp_ns;
     int64_t rx_timestamp_ns;

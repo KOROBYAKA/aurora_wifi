@@ -19,13 +19,13 @@ static const client_endpoint_t wrong_sources[] = {
     { UINT32_C(0xc0000201), 5050 },
 };
 static const protocol_start_test_t config = { SYNC_BASE + 5000000000LL, 3, 1000, 256 };
-static const uint8_t reg_req[] = { 1, 0x01 };
-static const uint8_t ptp_sync_done[] = { 1, 0x04 };
-static const uint8_t ack_start[] = { 1, 0x02, 0x06 };
+static const uint8_t reg_req[] = { 2, 0x01 };
+static const uint8_t ptp_sync_done[] = { 2, 0x04 };
+static const uint8_t ack_start[] = { 2, 0x02, 0x06 };
 static const uint8_t test_done[] = {
-    1, 0x09, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 1, 0xff
+    2, 0x09, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 1, 0xff
 };
-static const uint8_t zero_done[] = { 1, 0x09, 0, 0, 0, 0, 0, 0, 0, 0,
+static const uint8_t zero_done[] = { 2, 0x09, 0, 0, 0, 0, 0, 0, 0, 0,
                                      0, 0, 0, 0, 0, 0, 0, 0 };
 
 static const char *test_name;
@@ -663,7 +663,7 @@ static void rejects_invalid_and_out_of_state(void)
     const protocol_start_test_t invalid[] = {
         { config.start_time_ns, 0, 1000, 256 },
         { config.start_time_ns, 3, 0, 256 },
-        { config.start_time_ns, 3, 1000, 15 },
+        { config.start_time_ns, 3, 1000, 16 },
         { config.start_time_ns, 3, 1000, 65508 },
         { SYNC_BASE, 3, 1000, 256 },
         { SYNC_BASE - 1, 3, 1000, 256 },
