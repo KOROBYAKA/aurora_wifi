@@ -61,7 +61,7 @@ typedef enum {
 } client_configure_result_t;
 
 /*
- * All callbacks are required. No callback may dispatch events recursively.
+ * All callbacks except ptp_resync are required. No callback may dispatch events recursively.
  * Ordinary requests return promptly; true means local acceptance, not completion.
  * Buffers and config pointers are borrowed until return; copy them if needed later.
  */
@@ -71,6 +71,7 @@ typedef struct {
     bool (*send_control)(void *context, client_endpoint_t server,
                          const uint8_t *bytes, size_t size);
     bool (*ptp_start)(void *context); /* Followed by PTP_READY. */
+    void (*ptp_resync)(void *context); /* Optional asynchronous resynchronization request. */
     uint64_t (*monotonic_now_ns)(void *context);
     bool (*synchronized_now_ns)(void *context, int64_t *now_ns);
     /* Arm or replace the one-shot timer for this kind. */

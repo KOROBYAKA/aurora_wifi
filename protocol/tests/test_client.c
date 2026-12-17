@@ -41,12 +41,13 @@ static void fail_at(int line, const char *message)
 #define CHECK(expr) do { if (!(expr)) fail_at(__LINE__, #expr); } while (0)
 
 typedef enum {
-    NETWORK, TX, PTP, ARM, CANCEL, CONFIGURE, START, STOP, RESET
+    NETWORK, TX, PTP, RESYNC, ARM, CANCEL, CONFIGURE, START, STOP, RESET
 } call_kind_t;
 
 static const char *const call_names[] = {
-    "network_init", "send_control", "ptp_start", "timer_arm", "timer_cancel",
-    "generator_configure", "generator_start", "generator_stop", "reset_services"
+    "network_init", "send_control", "ptp_start", "ptp_resync", "timer_arm",
+    "timer_cancel", "generator_configure", "generator_start", "generator_stop",
+    "reset_services"
 };
 
 typedef struct {
@@ -75,6 +76,7 @@ typedef struct {
     bool network_ok;
     bool send_ok;
     bool ptp_ok;
+    unsigned ptp_resync_count;
     bool start_ok;
     bool stop_ok;
     bool reset_ok;
@@ -125,6 +127,13 @@ static bool ptp_start(void *context)
     mock_t *m = context;
     record(m, PTP);
     return m->ptp_ok;
+}
+
+static void ptp_resync(void *context)
+{
+    mock_t *m = context;
+    ++m->ptp_resync_count;
+    record(m, RESYNC);
 }
 
 static uint64_t monotonic_now(void *context)
@@ -307,7 +316,7 @@ static void expect_status(fixture_t *f, client_status_t actual, client_status_t 
     }
 }
 
-static void boot(fixture_t *f, bool network_ok)
+static void boot_with_resync(fixture_t *f, bool network_ok, bool enable_ptp_resync)
 {
     *f = (fixture_t){ .mock = {
         .mono_ns = MONO_BASE, .sync_ns = SYNC_BASE, .sync_available = true,
@@ -317,7 +326,9 @@ static void boot(fixture_t *f, bool network_ok)
     } };
     const client_ops_t ops = {
         .context = &f->mock, .network_init = network_init, .send_control = send_control,
-        .ptp_start = ptp_start, .monotonic_now_ns = monotonic_now,
+        .ptp_start = ptp_start,
+        .ptp_resync = enable_ptp_resync ? ptp_resync : NULL,
+        .monotonic_now_ns = monotonic_now,
         .synchronized_now_ns = synchronized_now, .timer_arm = timer_arm,
         .timer_cancel = timer_cancel, .generator_configure = generator_configure,
         .generator_start = generator_start, .generator_stop = generator_stop,
@@ -329,6 +340,11 @@ static void boot(fixture_t *f, bool network_ok)
     if (network_ok) {
         STATE(f, CLIENT_PROTOCOL_IDLE);
     }
+}
+
+static void boot(fixture_t *f, bool network_ok)
+{
+    boot_with_resync(f, network_ok, true);
 }
 
 static void dispatch(fixture_t *f, client_event_t event, client_status_t expected, int line)
@@ -359,6 +375,7 @@ static protocol_message_t start_message(protocol_start_test_t cfg)
     return (protocol_message_t){ .type = PROTOCOL_START_TEST, .body.start_test = cfg };
 }
 
+static const protocol_message_t ptp_sync = { .type = PROTOCOL_PTP_SYNC };
 static const protocol_message_t reinit = { .type = PROTOCOL_REINIT };
 
 #define RX_FROM(f, from, message) rx((f), (from), (message), CLIENT_OK, __LINE__)
@@ -526,6 +543,101 @@ static void normal_lifecycle(void)
     STATE(&f, CLIENT_PROTOCOL_READY);
 }
 
+static void ptp_resync_dispatch(void)
+{
+    fixture_t f;
+    boot(&f, true);
+    size_t at = f.mock.count;
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_IDLE);
+
+    EVENT(&f, CLIENT_EVENT_NETWORK_READY);
+    at = f.mock.count;
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_REGISTERING);
+
+    RX(&f, ack(PROTOCOL_REG_REQ));
+    at = f.mock.count;
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_SYNCHRONIZING);
+
+    EVENT(&f, CLIENT_EVENT_PTP_READY);
+    at = f.mock.count;
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_SYNCHRONIZING);
+
+    RX(&f, ack(PROTOCOL_PTP_SYNC_DONE));
+    at = f.mock.count;
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_READY);
+
+    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+    at = f.mock.count;
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_ARMED);
+    start_generator(&f, START_DEADLINE);
+
+    for (size_t i = 0; i < ARRAY_SIZE(wrong_sources); ++i) {
+        at = f.mock.count;
+        RX_FROM(&f, wrong_sources[i], ptp_sync);
+        NO_CALLS(&f, at);
+        CHECK(f.mock.ptp_resync_count == 0);
+    }
+
+    const uint64_t original_start = f.client.lifecycle.start_deadline_ns;
+    const uint64_t original_end = f.client.lifecycle.end_deadline_ns;
+    const protocol_start_test_t original_config = f.client.lifecycle.config;
+    at = f.mock.count;
+    for (unsigned i = 0; i < 3; ++i) {
+        RX(&f, ptp_sync);
+        CHECK(f.mock.ptp_resync_count == i + 1);
+    }
+    CALLS(&f, at, RESYNC, RESYNC, RESYNC);
+    STATE(&f, CLIENT_PROTOCOL_RUNNING);
+    CHECK(f.client.lifecycle.test_accepted);
+    CHECK(f.client.lifecycle.generator_started);
+    CHECK(f.client.lifecycle.start_deadline_ns == original_start);
+    CHECK(f.client.lifecycle.end_deadline_ns == original_end);
+    expect_config(&f.client.lifecycle.config, &original_config);
+
+    f.mock.mono_ns = END_DEADLINE;
+    at = f.mock.count;
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    CHECK(f.mock.ptp_resync_count == 3);
+    STATE(&f, CLIENT_PROTOCOL_RUNNING);
+
+    end_test(&f, CLIENT_EVENT_TEST_TIMEOUT, END_DEADLINE);
+    at = f.mock.count;
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_FINISHED);
+    DONE(&f, 513, 511, CLIENT_OK);
+    at = f.mock.count;
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_FINISHED);
+    CHECK(f.mock.ptp_resync_count == 3);
+
+    boot_with_resync(&f, true, false);
+    register_client(&f);
+    finish_sync(&f);
+    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+    start_generator(&f, START_DEADLINE);
+    at = f.mock.count;
+    RX(&f, ptp_sync);
+    RX(&f, ptp_sync);
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_RUNNING);
+    CHECK(f.mock.ptp_resync_count == 0);
+}
+
 static void reliable_exchanges(void)
 {
     static const struct {
@@ -564,6 +676,7 @@ static void reliable_exchanges(void)
         case PROTOCOL_PTP_SYNC_DONE: EVENT(&f, CLIENT_EVENT_PTP_READY); break;
         case PROTOCOL_TEST_DONE: DONE(&f, 513, 511, CLIENT_OK); break;
         case PROTOCOL_ACK:
+        case PROTOCOL_PTP_SYNC:
         case PROTOCOL_START_TEST:
         case PROTOCOL_TEST_DATA:
         case PROTOCOL_REINIT:
@@ -981,6 +1094,7 @@ int main(void)
         void (*run)(void);
     } tests[] = {
         { "normal lifecycle", normal_lifecycle },
+        { "PTP resync dispatch", ptp_resync_dispatch },
         { "reliable exchanges", reliable_exchanges },
         { "invalid and out-of-state events", rejects_invalid_and_out_of_state },
         { "deadline arithmetic", rejects_deadline_overflow },

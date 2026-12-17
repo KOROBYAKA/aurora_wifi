@@ -1,15 +1,15 @@
-# Measurement Protocol v2
+# Measurement Protocol v2.1
 
-Status: Draft — v2 specification.
+Status: Draft — v2.1 specification.
 
-This revision extends v1 with an explicit STA tag in `TEST_DATA` and IPv4-based measurement output. All other message layouts and protocol behavior are unchanged. Implementation conformance and integration testing must be verified separately.
+This revision extends v2.0 with the `PTP_SYNC` message for server-controlled resynchronization during a test. Existing message layouts are unchanged. Implementation conformance and integration testing must be verified separately.
 
 ## 1. Transport and parameters
 
 | Parameter | Value |
 |---|---|
 | Transport | UDP/IPv4 |
-| Protocol version | 2 |
+| Protocol version | 2 (v2.1 specification) |
 | Server UDP port | 8080 |
 | STA UDP port | 5050 |
 | Framing | One message per UDP datagram |
@@ -20,8 +20,9 @@ This revision extends v1 with an explicit STA tag in `TEST_DATA` and IPv4-based 
 | Control retry interval | 2000 ms |
 | Start lead time | 5 s (provisional server default) |
 | RX grace period | 2 s (provisional server default) |
+| PTP_SYNC dispatch interval | Server-configurable; 0 disables dispatch (e.g. 50 ms when enabled) |
 
-Control messages use unicast, except `REINIT`, which may be broadcast. PTP uses an independent transport. One server run and one STA initialization correspond to one experiment. A new experiment requires `REINIT` or fresh initialization. Version 2 is not wire-compatible with version 1; endpoints must use the same protocol version. No backward compatibility is required.
+Control messages use unicast, except `REINIT`, which may be broadcast. PTP uses an independent transport. One server run and one STA initialization correspond to one experiment. A new experiment requires `REINIT` or fresh initialization. The wire version remains 2; v2.0 message formats are preserved. No feature negotiation is defined. Resynchronization requires v2.1 support on both endpoints. Version 1 is not supported.
 
 ## 2. Common header and message types
 
@@ -38,6 +39,7 @@ Common header size: 2 B.
 |---|---|---|---:|---|
 | 0x01 | `REG_REQ` | STA → Server | 2 | Yes |
 | 0x02 | `ACK` | Bidirectional | 3 | No |
+| 0x03 | `PTP_SYNC` | Server → STA | 2 | No |
 | 0x04 | `PTP_SYNC_DONE` | STA → Server | 2 | Yes |
 | 0x06 | `START_TEST` | Server → STA | 16 | Yes |
 | 0x08 | `TEST_DATA` | STA → Server | 17 + L | No |
@@ -46,15 +48,17 @@ Common header size: 2 B.
 
 L is the number of padding bytes in `TEST_DATA`. All unlisted IDs, including 0x0A, are reserved.
 
-![Protocol v2 message layouts](protocol_message_layouts.png)
+![Protocol v2.1 message layouts](protocol_message_layouts.png)
 
 ## 3. Message formats
 
-### REG_REQ (0x01), PTP_SYNC_DONE (0x04), REINIT (0x0C)
+### REG_REQ (0x01), PTP_SYNC (0x03), PTP_SYNC_DONE (0x04), REINIT (0x0C)
 
 Common header only (2 B). No additional fields.
 
-`REG_REQ` registers a STA. `PTP_SYNC_DONE` reports that its synchronized clock is available. `REINIT` restarts the STA lifecycle.
+`REG_REQ` registers a STA. `PTP_SYNC` requests one PTP resynchronization attempt from a running STA. `PTP_SYNC_DONE` reports that its initial synchronized clock is available. `REINIT` restarts the STA lifecycle.
+
+`PTP_SYNC` is unicast, carries no PTP timestamps, and requires neither ACK nor retransmission. Processing is defined in §8.1.
 
 ### ACK (0x02)
 
@@ -130,6 +134,7 @@ stateDiagram-v2
     READY --> ARMED: START_TEST accepted / ACK
     ARMED --> RUNNING: Start reached within test window
     ARMED --> WAIT_GENERATOR_DONE: Test window already elapsed
+    RUNNING --> RUNNING: PTP_SYNC / request resync
     RUNNING --> WAIT_GENERATOR_DONE: End reached / finalize generator
     WAIT_GENERATOR_DONE --> WAIT_TEST_DONE_ACK: Final counters / TEST_DONE
     WAIT_TEST_DONE_ACK --> READY: ACK(TEST_DONE)
@@ -142,6 +147,8 @@ A first `START_TEST` is accepted only in `READY` before any test has been accept
 
 An identical accepted configuration is acknowledged again in any subsequent state without restarting the test. A different configuration is ignored until reinitialization. Returning to `READY` after `ACK(TEST_DONE)` does not permit a second test in the same lifecycle.
 
+`PTP_SYNC` is processed only in `RUNNING` within the test window. It does not change the protocol state, restart the generator or initiate another reliable control exchange.
+
 ## 5. Server state machine (required behavior)
 
 | State | Behavior / transition |
@@ -150,7 +157,7 @@ An identical accepted configuration is acknowledged again in any subsequent stat
 | WAITING_FOR_SYNC | Wait for all registered STAs to report PTP readiness |
 | CONFIGURING | Send START_TEST; wait for configuration ACK from each STA |
 | ARMED | All configuration ACKs received; wait for scheduled start |
-| RUNNING | Collect data and final reports until RX cutoff |
+| RUNNING | Collect data and final reports until RX cutoff; optionally dispatch PTP_SYNC during the test window |
 | FINISHED | Stop reception, drain logging queue and save results |
 
 ```mermaid
@@ -160,6 +167,7 @@ stateDiagram-v2
     WAITING_FOR_SYNC --> CONFIGURING: All synchronized
     CONFIGURING --> ARMED: All START_TEST ACKs received
     ARMED --> RUNNING: Scheduled start reached
+    RUNNING --> RUNNING: PTP_SYNC dispatch (optional)
     RUNNING --> FINISHED: RX cutoff reached
     FINISHED --> [*]
 ```
@@ -184,10 +192,14 @@ sequenceDiagram
     Note over C,S: Scheduled start
     loop Test window
         C->>S: TEST_DATA
+        opt PTP_SYNC dispatch enabled and STA selected
+            S->>C: PTP_SYNC
+            Note over C: Independent PTP resync attempt, no ACK
+        end
     end
     C->>S: TEST_DONE
     S->>C: ACK(TEST_DONE)
-    Note over C: READY; test already accepted
+    Note over C: READY - test already accepted
     Note over S: RX cutoff / save results
 ```
 
@@ -199,7 +211,7 @@ Stop-and-Wait applies only to `REG_REQ`, `PTP_SYNC_DONE`, `START_TEST` and `TEST
 - Match ACK by source endpoint, `acked_type` and outstanding exchange. Unexpected ACKs are ignored. ACK itself is not acknowledged.
 - A local UDP submission failure does not invalidate a pending message or an accepted command. A duplicate accepted message receives another ACK without repeating the original action.
 - STA uses monotonic retry deadlines. Early timer notifications rearm the original deadline. At or after the deadline, make one retry attempt and schedule the next deadline 2000 ms from the current monotonic time. No catch-up burst.
-- Invalid or unexpected new messages are ignored without ACK. `TEST_DATA` and `REINIT` are not reliable messages.
+- Invalid or unexpected new messages are ignored without ACK. `PTP_SYNC`, `TEST_DATA` and `REINIT` are not reliable messages.
 
 ## 8. Timing and final reporting
 
@@ -209,6 +221,7 @@ Stop-and-Wait applies only to `REG_REQ`, `PTP_SYNC_DONE`, `START_TEST` and `TEST
 | Start/end timers and retry | Monotonic |
 | TX timestamp | PTP-synchronized Unix epoch ns |
 | RX timestamp | Server `SO_TIMESTAMPNS` kernel timestamp |
+| PTP_SYNC dispatch | Server monotonic clock |
 | RX grace period | Monotonic |
 
 STA computes its local deadlines using closely sampled synchronized and monotonic clock readings:
@@ -218,13 +231,22 @@ start_deadline = monotonic_now + (start_time_ns - synchronized_now)
 end_deadline   = start_deadline + duration_s * 1000000000
 ```
 
-All deadline arithmetic must be representable. The test window is half-open: `[start_deadline, end_deadline)`. Early timer notifications are rearmed at their original deadlines. A late start within the window uses the remaining time. If either test timer is handled in `ARMED` at or after the end deadline, skip generation and finalize with zero counters. The generator independently enforces the original end deadline. No additional PTP synchronization or clock corrections are performed during the test.
+All deadline arithmetic must be representable. The test window is half-open: `[start_deadline, end_deadline)`. Early timer notifications are rearmed at their original deadlines. A late start within the window uses the remaining time. If either test timer is handled in `ARMED` at or after the end deadline, skip generation and finalize with zero counters. The generator independently enforces the original end deadline. Optional in-test PTP synchronization is triggered by `PTP_SYNC`; clock updates do not modify the committed monotonic deadlines.
 
 The STA requests finalization at test end and sends `TEST_DONE` only after the generator is quiescent and final counters are available. The finalization interface must also work if the generator has already stopped or never started.
 
 Server cutoff corresponds to `start_time_ns + duration_s * 1000000000 + rx_grace_period_ns`, scheduled using the server's monotonic clock. The server acknowledges accepted `TEST_DONE` messages without waiting for the cutoff and continues collecting test data during the grace period. Receipt of every final report is not a prerequisite for saving results. Missing reports are recorded as missing, not as zero counters.
 
 Accept data from participating, configured STAs within the scheduled receive window, even if a configuration ACK was lost. If configuration does not complete normally, there is no automatic coordination or recovery policy; the experiment may need to be restarted manually.
+
+### 8.1. In-test PTP synchronization
+
+- When enabled, the server sends `PTP_SYNC` to configured, non-finished STAs in round-robin order, one unicast datagram per dispatch interval. The interval is a server-local parameter; for N active STAs, the nominal per-STA period is N times the dispatch interval.
+- Dispatch begins within the scheduled test window and stops at its end, before the RX grace period. Advance to the next STA regardless of UDP submission success. Do not retry or send catch-up bursts.
+- An eligible STA in `RUNNING` requests one nonblocking PTP resynchronization attempt using the latest valid, sufficiently recent `Sync` / `Follow_Up` timestamp pair and initiates `Delay_Req` on the separate PTP transport. If no suitable pair is available or an exchange is already pending, ignore the trigger.
+- No application-level response is generated, including no `ACK` or `PTP_SYNC_DONE`. A lost trigger or unsuccessful refresh does not block the experiment; the STA retains its last valid clock model and awaits the next trigger. Test packet generation continues independently.
+- Resynchronization may update the clock model used for subsequent TX timestamps. Updates must be safe for concurrent readers; the original test deadlines and packet counters remain unchanged. The PTP timestamp-pair freshness limit, clock estimator, filtering, and TSF-based drift compensation are implementation parameters, not wire fields.
+- Round-robin controls trigger dispatch, not completion of PTP exchanges. PTP master Sync cadence is configured independently. No completion or synchronization-accuracy guarantee is defined.
 
 ## 9. Reinitialization and local failures
 
@@ -288,4 +310,4 @@ Only compute these loss counts when `received <= submitted <= generated` and the
 
 ## 12. Limitations
 
-No remote early termination with final reporting, guaranteed REINIT delivery, configuration deadline, atomic start guarantee, session/control sequence IDs, heartbeat, state reports, synchronization-loss handling, automatic reconnection or automatic recovery. Stale wire datagrams from previous runs are not distinguishable in all cases. Failed experiments are restarted manually. Clock stability and sufficient scheduling accuracy are assumed. PTP accuracy, queue handling, actual generator implementation and firmware resource management are outside the wire protocol.
+No remote early termination with final reporting, guaranteed REINIT or PTP_SYNC delivery, configuration deadline, atomic start guarantee, session/control sequence IDs, heartbeat, state reports, synchronization-loss handling, automatic reconnection or automatic recovery. Stale wire datagrams from previous runs are not distinguishable in all cases. Failed experiments are restarted manually. Clock stability and sufficient scheduling accuracy are assumed. PTP accuracy, queue handling, actual generator implementation and firmware resource management are outside the wire protocol.

@@ -17,6 +17,7 @@ static void check_fields(const protocol_message_t *actual,
     CHECK(actual->type == expected->type);
     switch (expected->type) {
     case PROTOCOL_REG_REQ:
+    case PROTOCOL_PTP_SYNC:
     case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_REINIT:
         break;
@@ -119,10 +120,13 @@ static const protocol_message_t done_message = {
 static void test_golden(void)
 {
     const uint8_t reg_wire[] = { 0x02, 0x01 };
+    const uint8_t ptp_sync_wire[] = { 0x02, 0x03 };
     const uint8_t sync_wire[] = { 0x02, 0x04 };
     const uint8_t reinit_wire[] = { 0x02, 0x0c };
     check_golden(&(protocol_message_t){ .type = PROTOCOL_REG_REQ },
                  reg_wire, sizeof(reg_wire));
+    check_golden(&(protocol_message_t){ .type = PROTOCOL_PTP_SYNC },
+                 ptp_sync_wire, sizeof(ptp_sync_wire));
     check_golden(&(protocol_message_t){ .type = PROTOCOL_PTP_SYNC_DONE },
                  sync_wire, sizeof(sync_wire));
     check_golden(&(protocol_message_t){ .type = PROTOCOL_REINIT },
@@ -158,7 +162,7 @@ static void test_rejected_ids(void)
     for (unsigned id = 0; id <= UINT8_MAX; ++id) {
         uint8_t wire[18] = { 0x02, (uint8_t)id };
         switch (id) {
-        case 0x01: case 0x02: case 0x04: case 0x06: case 0x08: case 0x09: case 0x0c:
+        case 0x01: case 0x02: case 0x03: case 0x04: case 0x06: case 0x08: case 0x09: case 0x0c:
             break;
         default:
             CHECK(!protocol_decode(wire, 2, &decoded));

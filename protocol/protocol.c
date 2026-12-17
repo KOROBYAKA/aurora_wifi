@@ -43,6 +43,7 @@ static size_t fixed_size(protocol_message_type_t type)
 {
     switch (type) {
     case PROTOCOL_REG_REQ:
+    case PROTOCOL_PTP_SYNC:
     case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_REINIT:
         return PROTOCOL_HEADER_SIZE;
@@ -122,6 +123,7 @@ size_t protocol_encode(const protocol_message_t *message, uint8_t *buffer,
         break;
     }
     case PROTOCOL_REG_REQ:
+    case PROTOCOL_PTP_SYNC:
     case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_REINIT:
         break;
@@ -196,6 +198,7 @@ bool protocol_decode(const uint8_t *buffer, size_t length,
         }
         break;
     case PROTOCOL_REG_REQ:
+    case PROTOCOL_PTP_SYNC:
     case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_REINIT:
         break;

@@ -197,6 +197,17 @@ static client_status_t handle_rx(client_t *client, const client_event_t *event)
     case PROTOCOL_START_TEST:
         return handle_start_test(client, &message->body.start_test);
     case PROTOCOL_REG_REQ:
+        break;
+    case PROTOCOL_PTP_SYNC:
+        if (client->lifecycle.state == CLIENT_RUNNING &&
+            client->ops.ptp_resync) {
+            const uint64_t now = client->ops.monotonic_now_ns(client->ops.context);
+            if (now >= client->lifecycle.start_deadline_ns &&
+                now < client->lifecycle.end_deadline_ns) {
+                client->ops.ptp_resync(client->ops.context);
+            }
+        }
+        break;
     case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_TEST_DATA:
     case PROTOCOL_TEST_DONE:
