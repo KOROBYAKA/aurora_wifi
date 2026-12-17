@@ -45,10 +45,12 @@ typedef struct {
     int64_t real_ns;
     uint64_t start_send_step_ns;
     bool fail_start_send;
+    bool fail_ptp_sync_send;
+    bool fail_ptp_timer_arm;
     size_t broadcast_count;
     tx_t tx[32];
     size_t tx_count;
-    uint64_t deadline[SERVER_TIMER_RX_CUTOFF + 1]; /* Zero means disarmed. */
+    uint64_t deadline[SERVER_TIMER_PTP_SYNC + 1]; /* Zero means disarmed. */
     server_measurement_t measurement;
     size_t measurement_count;
     server_sta_t results[4];
@@ -76,6 +78,9 @@ static bool send_unicast(void *context, server_endpoint_t to, const uint8_t *byt
         m->mono_ns += m->start_send_step_ns;
         m->real_ns += (int64_t)m->start_send_step_ns;
         return !m->fail_start_send;
+    }
+    if (bytes[1] == PROTOCOL_PTP_SYNC) {
+        return !m->fail_ptp_sync_send;
     }
     return true;
 }
@@ -105,6 +110,9 @@ static bool timer_arm(void *context, server_timer_t timer, uint64_t deadline)
 {
     mock_t *m = context;
     CHECK((size_t)timer < ARRAY_SIZE(m->deadline));
+    if (timer == SERVER_TIMER_PTP_SYNC && m->fail_ptp_timer_arm) {
+        return false;
+    }
     m->deadline[timer] = deadline;
     return true;
 }
@@ -132,7 +140,7 @@ static void experiment_finished(void *context, const server_sta_t *stations, siz
     m->result_count = count;
 }
 
-static void init(fixture_t *f, size_t count)
+static void init_with_interval(fixture_t *f, size_t count, uint64_t interval)
 {
     *f = (fixture_t){ .mock = { .mono_ns = MONO_BASE - SECOND,
                                .real_ns = REAL_BASE - (int64_t)SECOND } };
@@ -144,11 +152,17 @@ static void init(fixture_t *f, size_t count)
     };
     const server_config_t config = {
         .expected_sta_count = count, .duration_s = DURATION, .packet_rate_hz = RATE,
-        .packet_size_bytes = PACKET_SIZE, .start_lead_ns = LEAD, .rx_grace_ns = GRACE
+        .packet_size_bytes = PACKET_SIZE, .start_lead_ns = LEAD, .rx_grace_ns = GRACE,
+        .ptp_sync_interval_ns = interval
     };
     CHECK(server_init(&f->server, &ops, &config, f->storage, ARRAY_SIZE(f->storage)) == SERVER_OK);
     CHECK(server_get_state(&f->server) == SERVER_WAITING_FOR_ALL_STA);
     CHECK(f->mock.broadcast_count == 1 && f->mock.tx_count == 0);
+}
+
+static void init(fixture_t *f, size_t count)
+{
+    init_with_interval(f, count, 0);
 }
 
 static bool same_endpoint(server_endpoint_t lhs, server_endpoint_t rhs)
@@ -253,6 +267,36 @@ static size_t configure(fixture_t *f, server_endpoint_t last_sync, size_t count)
     CHECK(f->mock.deadline[SERVER_TIMER_RX_CUTOFF] == MONO_CUTOFF);
     CHECK(f->mock.deadline[SERVER_TIMER_RETRY] == MONO_BASE + RETRY);
     return at + 1;
+}
+
+static void enter_running(fixture_t *f, size_t count, uint64_t interval)
+{
+    const server_endpoint_t order[] = { a, b, c };
+    CHECK(count > 0 && count <= ARRAY_SIZE(order));
+    init_with_interval(f, count, interval);
+    for (size_t i = 0; i < count; ++i) {
+        register_sta(f, order[i]);
+    }
+    for (size_t i = 0; i + 1 < count; ++i) {
+        control(f, order[i], PROTOCOL_PTP_SYNC_DONE);
+    }
+    configure(f, order[count - 1], count);
+    for (size_t i = 0; i < count; ++i) {
+        ack(f, order[i], PROTOCOL_START_TEST);
+    }
+    CHECK(server_get_state(&f->server) == SERVER_ARMED);
+    f->mock.mono_ns = MONO_START;
+    timeout(f, SERVER_TIMER_START, SERVER_EVENT_START_TIME_REACHED);
+    CHECK(server_get_state(&f->server) == SERVER_RUNNING);
+}
+
+static void expect_ptp_sync(const fixture_t *f, size_t at, server_endpoint_t to)
+{
+    CHECK(at < f->mock.tx_count);
+    const tx_t *tx = &f->mock.tx[at];
+    const uint8_t expected[] = { PROTOCOL_VERSION, PROTOCOL_PTP_SYNC };
+    CHECK(same_endpoint(tx->to, to) && tx->size == sizeof(expected));
+    CHECK(memcmp(tx->bytes, expected, sizeof(expected)) == 0);
 }
 
 static void expect_start(const tx_t *tx, server_endpoint_t to)
@@ -555,6 +599,143 @@ static void test_multiple_sta(void)
     expect_finished_silence(&f);
 }
 
+static void test_ptp_sync_dispatch_timing(void)
+{
+    const uint64_t interval = SECOND / 10;
+    fixture_t f;
+    enter_running(&f, 1, 0);
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == 0);
+    size_t at = f.mock.tx_count;
+    dispatch(&f, (server_event_t){ .type = SERVER_EVENT_PTP_SYNC });
+    CHECK(f.mock.tx_count == at);
+
+    enter_running(&f, 1, interval);
+    at = f.mock.tx_count;
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == MONO_START + interval);
+    f.mock.mono_ns = MONO_START + interval - 1;
+    dispatch(&f, (server_event_t){ .type = SERVER_EVENT_PTP_SYNC });
+    CHECK(f.mock.tx_count == at);
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == MONO_START + interval);
+
+    /* A late delivery sends one trigger and schedules from now, never catches up. */
+    f.mock.mono_ns = MONO_START + 5 * interval + 1;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    expect_ptp_sync(&f, at, a);
+    CHECK(f.mock.tx_count == at + 1);
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == f.mock.mono_ns + interval);
+    dispatch(&f, (server_event_t){ .type = SERVER_EVENT_PTP_SYNC });
+    CHECK(f.mock.tx_count == at + 1);
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == f.mock.mono_ns + interval);
+
+    f.mock.mono_ns = MONO_END - interval;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    expect_ptp_sync(&f, at + 1, a);
+    CHECK(f.mock.tx_count == at + 2);
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == 0);
+    f.mock.mono_ns = MONO_END;
+    dispatch(&f, (server_event_t){ .type = SERVER_EVENT_PTP_SYNC });
+    CHECK(f.mock.tx_count == at + 2);
+    CHECK(server_get_state(&f.server) == SERVER_RUNNING);
+
+    /* The RX grace period is not part of the PTP dispatch window. */
+    enter_running(&f, 1, 3 * SECOND);
+    at = f.mock.tx_count;
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == 0);
+    CHECK(f.server.test_end_deadline_ns == MONO_END);
+    f.mock.mono_ns = MONO_END;
+    dispatch(&f, (server_event_t){ .type = SERVER_EVENT_PTP_SYNC });
+    CHECK(f.mock.tx_count == at);
+    CHECK(f.mock.finish_count == 0 && server_get_state(&f.server) == SERVER_RUNNING);
+
+    f.mock.mono_ns = MONO_CUTOFF;
+    timeout(&f, SERVER_TIMER_RX_CUTOFF, SERVER_EVENT_RX_CUTOFF);
+    at = f.mock.tx_count;
+    dispatch(&f, (server_event_t){ .type = SERVER_EVENT_PTP_SYNC });
+    CHECK(f.mock.tx_count == at && f.mock.finish_count == 1);
+}
+
+static void test_ptp_sync_round_robin(void)
+{
+    const uint64_t interval = SECOND / 10;
+    fixture_t f;
+    enter_running(&f, 3, interval);
+    size_t at = f.mock.tx_count;
+
+    f.mock.fail_ptp_sync_send = true;
+    f.mock.mono_ns = MONO_START + interval;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    expect_ptp_sync(&f, at, a);
+    CHECK(f.mock.tx_count == at + 1);
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == MONO_START + 2 * interval);
+
+    f.mock.fail_ptp_sync_send = false;
+    f.mock.mono_ns = MONO_START + 2 * interval;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    expect_ptp_sync(&f, at + 1, b);
+    f.mock.mono_ns = MONO_START + 3 * interval;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    expect_ptp_sync(&f, at + 2, c);
+    f.mock.mono_ns = MONO_START + 4 * interval;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    expect_ptp_sync(&f, at + 3, a);
+
+    /* A reported STA is skipped using the live registry; cursor still wraps. */
+    f.mock.mono_ns = MONO_START + 4 * interval + 1;
+    report(&f, b, 10, 9);
+    const size_t after_report = f.mock.tx_count;
+    f.mock.mono_ns = MONO_START + 5 * interval;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    expect_ptp_sync(&f, after_report, c);
+    f.mock.mono_ns = MONO_START + 6 * interval;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    expect_ptp_sync(&f, after_report + 1, a);
+
+    f.mock.mono_ns = MONO_START + 6 * interval + 1;
+    report(&f, a, 11, 10);
+    report(&f, c, 12, 12);
+    const size_t after_reports = f.mock.tx_count;
+    f.mock.mono_ns = MONO_START + 7 * interval;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    CHECK(f.mock.tx_count == after_reports);
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == 0);
+    dispatch(&f, (server_event_t){ .type = SERVER_EVENT_PTP_SYNC });
+    CHECK(f.mock.tx_count == after_reports);
+}
+
+static void test_ptp_sync_timer_failure(void)
+{
+    fixture_t f;
+    init_with_interval(&f, 1, SECOND / 10);
+    register_sta(&f, a);
+    configure(&f, a, 1);
+    ack(&f, a, PROTOCOL_START_TEST);
+    f.mock.fail_ptp_timer_arm = true;
+    f.mock.mono_ns = MONO_START;
+    CHECK(server_handle_event(&f.server, &(server_event_t){
+        .type = SERVER_EVENT_START_TIME_REACHED
+    }) == SERVER_FATAL);
+    CHECK(server_get_state(&f.server) == SERVER_RUNNING);
+    CHECK(f.mock.tx_count == 3);
+}
+
+static void test_ptp_sync_arm_when_ack_enters_running(void)
+{
+    const uint64_t interval = SECOND / 10;
+    fixture_t f;
+    init_with_interval(&f, 1, interval);
+    register_sta(&f, a);
+    configure(&f, a, 1);
+    f.mock.mono_ns = MONO_START;
+    ack(&f, a, PROTOCOL_START_TEST);
+    CHECK(server_get_state(&f.server) == SERVER_RUNNING);
+    CHECK(f.mock.deadline[SERVER_TIMER_PTP_SYNC] == MONO_START + interval);
+    const size_t at = f.mock.tx_count;
+    f.mock.mono_ns += interval;
+    timeout(&f, SERVER_TIMER_PTP_SYNC, SERVER_EVENT_PTP_SYNC);
+    expect_ptp_sync(&f, at, a);
+    CHECK(f.mock.tx_count == at + 1);
+}
+
 int main(void)
 {
     test_name = "one STA / ACK before start";
@@ -565,6 +746,14 @@ int main(void)
     test_multiple_sta_complete();
     test_name = "multiple STAs / staggered retries and incomplete results";
     test_multiple_sta();
+    test_name = "PTP_SYNC dispatch timing";
+    test_ptp_sync_dispatch_timing();
+    test_name = "PTP_SYNC round robin";
+    test_ptp_sync_round_robin();
+    test_name = "PTP_SYNC timer failure";
+    test_ptp_sync_timer_failure();
+    test_name = "PTP_SYNC ACK transition";
+    test_ptp_sync_arm_when_ack_enters_running();
     puts("server tests passed");
     return EXIT_SUCCESS;
 }

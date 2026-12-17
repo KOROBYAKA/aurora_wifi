@@ -18,7 +18,8 @@ namespace {
 constexpr std::int64_t ns_per_second = 1000000000;
 constexpr std::uint64_t ns_per_millisecond = 1000000;
 constexpr std::array timer_events{
-    SERVER_EVENT_RETRY_TIMEOUT, SERVER_EVENT_START_TIME_REACHED, SERVER_EVENT_RX_CUTOFF
+    SERVER_EVENT_RETRY_TIMEOUT, SERVER_EVENT_START_TIME_REACHED, SERVER_EVENT_RX_CUTOFF,
+    SERVER_EVENT_PTP_SYNC
 };
 
 [[noreturn]] void fail_system(const char* operation, int error)
@@ -154,6 +155,7 @@ void Controller::work_loop()
             }
             if (ready.revents & POLLIN) {
                 handle_rx();
+                handle_timers();
             }
         }
     } catch (...) {

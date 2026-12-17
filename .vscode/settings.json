@@ -1,0 +1,4 @@
+{
+    "idf.currentSetup": "/opt/esp/idf",
+    "cmake.sourceDirectory": "/workspaces/aurora_wifi/firmware"
+}

@@ -21,6 +21,12 @@ cli_args parse_args(CLI::App& app, int argc, char** argv)
                           static_cast<int>(PROTOCOL_MAX_UDP_PAYLOAD)))->required();
     const auto* output = app.add_option("-o,--output", "CSV output path")
         ->type_name("PATH")->required();
+    constexpr auto max_interval_ms =
+        std::numeric_limits<std::uint64_t>::max() / UINT64_C(1000000);
+    std::uint64_t ptp_sync_interval_ms = 0;
+    app.add_option("--ptp-sync-interval-ms", ptp_sync_interval_ms,
+                   "PTP resynchronization dispatch interval [ms] (0 disables)")
+        ->check(CLI::Range(std::uint64_t{0}, max_interval_ms));
 
     app.parse(argc, argv);
 
@@ -33,5 +39,7 @@ cli_args parse_args(CLI::App& app, int argc, char** argv)
     args.protocol_config.duration_s = duration->as<std::uint16_t>();
     args.protocol_config.packet_rate_hz = packet_rate->as<std::uint16_t>();
     args.protocol_config.packet_size_bytes = payload_size->as<std::uint16_t>();
+    args.protocol_config.ptp_sync_interval_ns =
+        ptp_sync_interval_ms * UINT64_C(1000000);
     return args;
 }

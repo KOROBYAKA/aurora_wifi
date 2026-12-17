@@ -95,7 +95,46 @@ static void finish(server_t *server)
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_RETRY);
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_START);
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_RX_CUTOFF);
+    server->ops.timer_cancel(server->ops.context, SERVER_TIMER_PTP_SYNC);
+    server->ptp_sync_timer_active = false;
     server->ops.experiment_finished(server->ops.context, server->stations, server->sta_count);
+}
+
+static void cancel_ptp_sync(server_t *server)
+{
+    server->ptp_sync_timer_active = false;
+    server->ops.timer_cancel(server->ops.context, SERVER_TIMER_PTP_SYNC);
+}
+
+static bool ptp_sync_eligible(const server_sta_t *sta)
+{
+    return sta->registered && sta->start_acked && !sta->has_report;
+}
+
+static server_status_t schedule_ptp_sync(server_t *server, uint64_t from)
+{
+    const uint64_t interval = server->config.ptp_sync_interval_ns;
+    if (server->state != SERVER_RUNNING || interval == 0 ||
+        from >= server->test_end_deadline_ns ||
+        interval >= server->test_end_deadline_ns - from) {
+        cancel_ptp_sync(server);
+        return SERVER_OK;
+    }
+
+    const uint64_t deadline = from + interval;
+    if (arm_timer(server, SERVER_TIMER_PTP_SYNC, deadline) != SERVER_OK) {
+        server->ptp_sync_timer_active = false;
+        return SERVER_FATAL;
+    }
+    server->ptp_sync_deadline_ns = deadline;
+    server->ptp_sync_timer_active = true;
+    return SERVER_OK;
+}
+
+static server_status_t enter_running(server_t *server, uint64_t now)
+{
+    server->state = SERVER_RUNNING;
+    return schedule_ptp_sync(server, now);
 }
 
 static server_status_t schedule_retry(server_t *server)
@@ -137,6 +176,8 @@ static server_status_t configure_stations(server_t *server)
     if (!add_realtime_ns(realtime_now, config->start_lead_ns, &server->start_time_ns) ||
         !add_realtime_ns(server->start_time_ns, receive_duration, &server->rx_cutoff_time_ns) ||
         !add_ns(mono_now, config->start_lead_ns, &server->start_deadline_ns) ||
+        !add_ns(server->start_deadline_ns, config->duration_s * NS_PER_SECOND,
+                &server->test_end_deadline_ns) ||
         !add_ns(server->start_deadline_ns, receive_duration, &server->rx_cutoff_deadline_ns)) {
         return SERVER_FATAL;
     }
@@ -235,9 +276,12 @@ static server_status_t handle_ack(server_t *server, server_sta_t *sta,
             return schedule_retry(server);
         }
     }
-    server->state = now < server->start_deadline_ns ? SERVER_ARMED : SERVER_RUNNING;
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_RETRY);
-    return SERVER_OK;
+    if (now < server->start_deadline_ns) {
+        server->state = SERVER_ARMED;
+        return SERVER_OK;
+    }
+    return enter_running(server, now);
 }
 
 static void handle_data(server_t *server, const server_sta_t *sta, const server_event_t *event)
@@ -309,11 +353,55 @@ static server_status_t handle_rx(server_t *server, const server_event_t *event, 
         }
         break;
     case PROTOCOL_REG_REQ:
+    case PROTOCOL_PTP_SYNC:
     case PROTOCOL_START_TEST:
     case PROTOCOL_REINIT:
         break;
     }
     return SERVER_OK;
+}
+
+static server_status_t handle_ptp_sync_timeout(server_t *server, uint64_t now)
+{
+    if (!server->ptp_sync_timer_active || server->state != SERVER_RUNNING) {
+        return SERVER_OK;
+    }
+    if (now >= server->test_end_deadline_ns) {
+        cancel_ptp_sync(server);
+        return SERVER_OK;
+    }
+    if (now < server->ptp_sync_deadline_ns) {
+        const server_status_t status =
+            arm_timer(server, SERVER_TIMER_PTP_SYNC, server->ptp_sync_deadline_ns);
+        if (status != SERVER_OK) {
+            server->ptp_sync_timer_active = false;
+        }
+        return status;
+    }
+
+    size_t selected = server->sta_count;
+    for (size_t offset = 0; offset < server->sta_count; ++offset) {
+        const size_t index = (server->next_ptp_sync_sta + offset) % server->sta_count;
+        if (ptp_sync_eligible(&server->stations[index])) {
+            selected = index;
+            break;
+        }
+    }
+    if (selected == server->sta_count) {
+        cancel_ptp_sync(server);
+        return SERVER_OK;
+    }
+
+    const protocol_message_t message = { .type = PROTOCOL_PTP_SYNC };
+    uint8_t bytes[PROTOCOL_HEADER_SIZE];
+    const size_t size = protocol_encode(&message, bytes, sizeof(bytes));
+    if (size == 0) {
+        return SERVER_FATAL;
+    }
+    (void)server->ops.send_unicast(server->ops.context,
+                                  server->stations[selected].endpoint, bytes, size);
+    server->next_ptp_sync_sta = (selected + 1) % server->sta_count;
+    return schedule_ptp_sync(server, now);
 }
 
 server_status_t server_handle_event(server_t *server, const server_event_t *event)
@@ -332,8 +420,14 @@ server_status_t server_handle_event(server_t *server, const server_event_t *even
         finish(server);
         return SERVER_OK;
     }
+    if (server->state == SERVER_RUNNING && server->ptp_sync_timer_active &&
+        now >= server->test_end_deadline_ns) {
+        cancel_ptp_sync(server);
+    }
     if (server->state == SERVER_ARMED && now >= server->start_deadline_ns) {
-        server->state = SERVER_RUNNING;
+        if (enter_running(server, now) != SERVER_OK) {
+            return SERVER_FATAL;
+        }
     }
 
     switch (event->type) {
@@ -351,6 +445,8 @@ server_status_t server_handle_event(server_t *server, const server_event_t *even
             return arm_timer(server, SERVER_TIMER_RX_CUTOFF, server->rx_cutoff_deadline_ns);
         }
         break;
+    case SERVER_EVENT_PTP_SYNC:
+        return handle_ptp_sync_timeout(server, now);
     }
     return SERVER_OK;
 }

@@ -31,6 +31,7 @@ typedef struct {
     uint16_t packet_size_bytes;
     uint64_t start_lead_ns; /* Must be positive. */
     uint64_t rx_grace_ns;
+    uint64_t ptp_sync_interval_ns; /* Zero disables periodic resynchronization. */
 } server_config_t;
 
 typedef struct {
@@ -62,14 +63,16 @@ typedef struct {
 typedef enum {
     SERVER_TIMER_RETRY,
     SERVER_TIMER_START,
-    SERVER_TIMER_RX_CUTOFF
+    SERVER_TIMER_RX_CUTOFF,
+    SERVER_TIMER_PTP_SYNC
 } server_timer_t;
 
 typedef enum {
     SERVER_EVENT_RX_MESSAGE,
     SERVER_EVENT_RETRY_TIMEOUT,
     SERVER_EVENT_START_TIME_REACHED,
-    SERVER_EVENT_RX_CUTOFF
+    SERVER_EVENT_RX_CUTOFF,
+    SERVER_EVENT_PTP_SYNC
 } server_event_type_t;
 
 typedef struct {
@@ -116,7 +119,11 @@ typedef struct {
     int64_t start_time_ns;
     int64_t rx_cutoff_time_ns;
     uint64_t start_deadline_ns;
+    uint64_t test_end_deadline_ns;
     uint64_t rx_cutoff_deadline_ns;
+    uint64_t ptp_sync_deadline_ns;
+    size_t next_ptp_sync_sta;
+    bool ptp_sync_timer_active;
     uint8_t start_message[PROTOCOL_START_TEST_SIZE];
 } server_t;
 

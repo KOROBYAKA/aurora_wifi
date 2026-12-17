@@ -52,7 +52,7 @@ private:
     int socket_fd = -1;
     server_t server{};
     std::vector<server_sta_t> stations;
-    std::array<std::optional<std::uint64_t>, 3> timers{};
+    std::array<std::optional<std::uint64_t>, 4> timers{};
     LoggerQueue msg_q;
     std::thread logger_thread;
     std::exception_ptr logger_error;
