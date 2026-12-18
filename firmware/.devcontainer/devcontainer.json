@@ -1,0 +1,20 @@
+{
+    "name": "ESP-IDF QEMU",
+    "build": {
+        "dockerfile": "Dockerfile"
+    },
+    "workspaceMount": "source=${localWorkspaceFolder}/..,target=/workspaces/aurora_wifi,type=bind",
+    "workspaceFolder": "/workspaces/aurora_wifi/firmware",
+    "customizations": {
+        "vscode": {
+            "settings": {
+                "terminal.integrated.defaultProfile.linux": "bash"
+            },
+            "extensions": [
+                "espressif.esp-idf-extension",
+                "espressif.esp-idf-web"
+            ]
+        }
+    },
+    "runArgs": ["--privileged"]
+}
