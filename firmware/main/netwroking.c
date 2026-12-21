@@ -5,6 +5,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -123,4 +124,20 @@ int init_udp_socket(unsigned int sock_num)
     }
     ESP_LOGI(TAG, "Socket bound: %s:%u", inet_ntoa(addr.sin_addr), sock_num);
     return sock;
+}
+
+bool udp_submit_before(int socket_fd, uint32_t ipv4, uint16_t port, const uint8_t *data,
+                       size_t size, uint64_t deadline_ns)
+{
+    const struct sockaddr_in destination = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(ipv4),
+        .sin_port = htons(port),
+    };
+    if ((uint64_t)esp_timer_get_time() * UINT64_C(1000) >= deadline_ns) {
+        return false;
+    }
+    const ssize_t sent = sendto(socket_fd, data, size, MSG_DONTWAIT,
+                                (const struct sockaddr *)&destination, sizeof(destination));
+    return sent >= 0 && (size_t)sent == size;
 }
