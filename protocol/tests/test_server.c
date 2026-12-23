@@ -39,6 +39,7 @@ typedef struct {
 typedef struct {
     uint64_t mono_ns;
     bool fail_broadcast_start;
+    bool fail_broadcast_reinit;
     size_t broadcast_count;
     size_t start_broadcast_count;
     tx_t last_broadcast;
@@ -79,6 +80,9 @@ static bool send_broadcast(void *context, uint16_t port, const uint8_t *bytes, s
     if (bytes[1] == PROTOCOL_START_TEST) {
         ++m->start_broadcast_count;
         return !m->fail_broadcast_start;
+    }
+    if (bytes[1] == PROTOCOL_REINIT) {
+        return !m->fail_broadcast_reinit;
     }
     return true;
 }
@@ -491,6 +495,34 @@ static void test_deadline_overflow(void)
     }
 }
 
+static void test_reinit_broadcast_failure(void)
+{
+    /* Local submission failure of REINIT in server_init aborts initialization
+     * (SERVER_FATAL) without arming timers or retransmitting. */
+    fixture_t f = { .mock = { .mono_ns = MONO_BASE, .fail_broadcast_reinit = true } };
+    const server_ops_t ops = {
+        .context = &f.mock, .send_unicast = send_unicast, .send_broadcast = send_broadcast,
+        .monotonic_now_ns = monotonic_now,
+        .timer_arm = timer_arm, .timer_cancel = timer_cancel,
+        .experiment_finished = experiment_finished
+    };
+    const server_config_t config = {
+        .expected_sta_count = 1, .start_delay_ms = START_DELAY_MS,
+        .duration_s = DURATION, .packet_rate_hz = RATE,
+        .packet_size_bytes = PACKET_SIZE, .rx_grace_ns = GRACE
+    };
+    CHECK(server_init(&f.server, &ops, &config, f.storage, ARRAY_SIZE(f.storage))
+          == SERVER_FATAL);
+    /* Exactly one broadcast attempt was made (the REINIT), and it carried the
+     * REINIT id. No START_TEST was emitted and no timer was armed. */
+    CHECK(f.mock.broadcast_count == 1);
+    CHECK(f.mock.last_broadcast.bytes[1] == PROTOCOL_REINIT);
+    CHECK(f.mock.start_broadcast_count == 0);
+    for (size_t j = 0; j < ARRAY_SIZE(f.mock.deadline); ++j) {
+        CHECK(f.mock.deadline[j] == 0);
+    }
+}
+
 static void test_init_rejects_invalid_config(void)
 {
     server_t s;
@@ -533,6 +565,8 @@ int main(void)
     test_incomplete_results();
     test_name = "broadcast failure aborts";
     test_broadcast_failure_aborts();
+    test_name = "REINIT broadcast failure aborts init";
+    test_reinit_broadcast_failure();
     test_name = "deadline overflow";
     test_deadline_overflow();
     test_name = "init rejects invalid config";

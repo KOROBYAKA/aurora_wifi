@@ -55,7 +55,10 @@ server_status_t server_init(server_t *server, const server_ops_t *ops,
     const protocol_message_t reinit = { .type = PROTOCOL_REINIT };
     uint8_t bytes[PROTOCOL_HEADER_SIZE];
     const size_t size = protocol_encode(&reinit, bytes, sizeof(bytes));
-    (void)server->ops.send_broadcast(server->ops.context, PROTOCOL_STA_PORT, bytes, size);
+    if (size != PROTOCOL_HEADER_SIZE ||
+        !server->ops.send_broadcast(server->ops.context, PROTOCOL_STA_PORT, bytes, size)) {
+        return SERVER_FATAL;
+    }
     return SERVER_OK;
 }
 
