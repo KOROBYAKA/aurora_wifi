@@ -1,14 +1,17 @@
 #include <errno.h>
+#include <inttypes.h>
 #include <unistd.h>
 
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "nvs_flash.h"
 
@@ -76,6 +79,14 @@ static esp_err_t wifi_setup_sta(void)
     ESP_RETURN_ON_ERROR(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20), TAG, "Failed to set Wi-Fi bandwidth");
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg), TAG, "Failed to set station config");
     ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "Failed to disable Wi-Fi power save");
+
+    // Spread association attempts across STAs so a group boot does not collide
+    // on auth/assoc. Random 0..500 ms before we let the driver start and the
+    // event handler kick off esp_wifi_connect().
+    uint32_t delay_ms = esp_random() % 501;
+    ESP_LOGI(TAG, "Pre-connect stagger: %" PRIu32 " ms", delay_ms);
+    vTaskDelay(pdMS_TO_TICKS(delay_ms));
+
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Failed to start Wi-Fi");
     return ESP_OK;
 }

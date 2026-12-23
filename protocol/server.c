@@ -16,7 +16,9 @@ server_config_t server_default_config(void)
 {
     return (server_config_t){
         .start_delay_ms = SERVER_DEFAULT_START_DELAY_MS,
-        .rx_grace_ns = SERVER_DEFAULT_RX_GRACE_NS
+        .rx_grace_ns = SERVER_DEFAULT_RX_GRACE_NS,
+        .start_retry_interval_ms = SERVER_DEFAULT_START_RETRY_INTERVAL_MS,
+        .start_retry_safety_ms = SERVER_DEFAULT_START_RETRY_SAFETY_MS
     };
 }
 
@@ -46,6 +48,12 @@ server_status_t server_init(server_t *server, const server_ops_t *ops,
         .ops = *ops, .config = *config, .state = SERVER_WAITING_FOR_ALL_STA,
         .stations = stations
     };
+    if (server->config.start_retry_interval_ms == 0) {
+        server->config.start_retry_interval_ms = SERVER_DEFAULT_START_RETRY_INTERVAL_MS;
+    }
+    if (server->config.start_retry_safety_ms == 0) {
+        server->config.start_retry_safety_ms = SERVER_DEFAULT_START_RETRY_SAFETY_MS;
+    }
     const protocol_message_t start = { .type = PROTOCOL_START_TEST, .body.start_test = test };
     if (protocol_encode(&start, server->start_message, sizeof(server->start_message)) !=
         PROTOCOL_START_TEST_SIZE) {
@@ -88,12 +96,87 @@ static void finish(server_t *server)
     server->state = SERVER_FINISHED;
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_START);
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_RX_CUTOFF);
+    server->ops.timer_cancel(server->ops.context, SERVER_TIMER_START_RETRY);
     server->ops.experiment_finished(server->ops.context, server->stations, server->sta_count);
 }
 
-/* Compute deadlines, submit the single START_TEST broadcast and arm the two timers.
- * Any arithmetic or local-submission failure aborts the experiment; the spec forbids
- * a second START_TEST in the same lifecycle.
+/* Re-encode the cached START_TEST message with an updated start_delay_ms,
+ * preserving the other test parameters. Returns the encoded size, or zero on failure.
+ */
+static size_t rewrite_start_delay(const server_t *server, uint32_t delay_ms,
+                                  uint8_t *out, size_t capacity)
+{
+    protocol_message_t message;
+    if (!protocol_decode(server->start_message, PROTOCOL_START_TEST_SIZE, &message) ||
+        message.type != PROTOCOL_START_TEST) {
+        return 0;
+    }
+    message.body.start_test.start_delay_ms = delay_ms;
+    return protocol_encode(&message, out, capacity);
+}
+
+/* Round-robin pick of the next unacked station starting at server->start_retry_cursor.
+ * Returns NULL if every station has acked.
+ */
+static server_sta_t *next_unacked(server_t *server)
+{
+    for (size_t i = 0; i < server->sta_count; ++i) {
+        const size_t idx = (server->start_retry_cursor + i) % server->sta_count;
+        if (!server->stations[idx].start_acked) {
+            server->start_retry_cursor = (idx + 1) % server->sta_count;
+            return &server->stations[idx];
+        }
+    }
+    return NULL;
+}
+
+/* Emit one START_TEST unicast to the next unacked station (if any) and rearm the
+ * retry timer. Stops retrying cleanly when every STA has acked or the remaining
+ * window to the absolute start deadline is below the safety margin. */
+static server_status_t start_retry_tick(server_t *server)
+{
+    if (server->state != SERVER_ARMED) {
+        return SERVER_OK;
+    }
+
+    const uint64_t now = server->ops.monotonic_now_ns(server->ops.context);
+    const uint64_t safety_ns = (uint64_t)server->config.start_retry_safety_ms * NS_PER_MS;
+    if (now + safety_ns >= server->start_deadline_ns) {
+        /* No time left to deliver and process a retry safely; give up. */
+        server->ops.timer_cancel(server->ops.context, SERVER_TIMER_START_RETRY);
+        return SERVER_OK;
+    }
+
+    server_sta_t *sta = next_unacked(server);
+    if (!sta) {
+        server->ops.timer_cancel(server->ops.context, SERVER_TIMER_START_RETRY);
+        return SERVER_OK;
+    }
+
+    const uint64_t remaining_ns = server->start_deadline_ns - now;
+    const uint32_t remaining_ms = (uint32_t)(remaining_ns / NS_PER_MS);
+
+    uint8_t encoded[PROTOCOL_START_TEST_SIZE];
+    const size_t size = rewrite_start_delay(server, remaining_ms,
+                                            encoded, sizeof(encoded));
+    if (size != PROTOCOL_START_TEST_SIZE) {
+        return SERVER_FATAL;
+    }
+    (void)server->ops.send_unicast(server->ops.context, sta->endpoint, encoded, size);
+
+    uint64_t next;
+    if (!add_u64(now, (uint64_t)server->config.start_retry_interval_ms * NS_PER_MS,
+                 &next)) {
+        return SERVER_FATAL;
+    }
+    return server->ops.timer_arm(server->ops.context, SERVER_TIMER_START_RETRY, next)
+        ? SERVER_OK : SERVER_FATAL;
+}
+
+/* Compute deadlines, arm timers, and drive the first START_TEST unicast immediately.
+ * Replaces the earlier single-broadcast mechanism with round-robin unicast retries
+ * that ACK per STA; per-message start_delay_ms is rewritten each tick so all STAs
+ * target the same absolute start moment regardless of when they first receive it.
  */
 static server_status_t broadcast_start(server_t *server)
 {
@@ -107,21 +190,18 @@ static server_status_t broadcast_start(server_t *server)
         !add_u64(end, config->rx_grace_ns, &cutoff)) {
         return SERVER_FATAL;
     }
-    if (!server->ops.send_broadcast(server->ops.context, PROTOCOL_STA_PORT,
-                                    server->start_message, PROTOCOL_START_TEST_SIZE)) {
-        return SERVER_FATAL;
-    }
 
     server->broadcast_monotonic_ns = now;
     server->start_deadline_ns = start;
     server->test_end_deadline_ns = end;
     server->rx_cutoff_deadline_ns = cutoff;
+    server->start_retry_cursor = 0;
     if (!server->ops.timer_arm(server->ops.context, SERVER_TIMER_START, start) ||
         !server->ops.timer_arm(server->ops.context, SERVER_TIMER_RX_CUTOFF, cutoff)) {
         return SERVER_FATAL;
     }
     server->state = SERVER_ARMED;
-    return SERVER_OK;
+    return start_retry_tick(server);
 }
 
 static server_status_t register_station(server_t *server, server_endpoint_t source,
@@ -142,12 +222,23 @@ static server_status_t register_station(server_t *server, server_endpoint_t sour
         ? broadcast_start(server) : SERVER_OK;
 }
 
-static void handle_ack(server_sta_t *sta, protocol_message_type_t type)
+static void handle_ack(server_t *server, server_sta_t *sta, protocol_message_type_t type)
 {
     /* Only START_TEST acceptance is tracked here; REG_REQ/TEST_DONE ACKs are
-     * sent by the server, not received. No retry logic is attached. */
+     * sent by the server, not received. The retry tick walks the registry
+     * each firing and stops itself once every STA has acked. */
     if (type == PROTOCOL_START_TEST) {
         sta->start_acked = true;
+        bool all = true;
+        for (size_t i = 0; i < server->sta_count; ++i) {
+            if (!server->stations[i].start_acked) {
+                all = false;
+                break;
+            }
+        }
+        if (all) {
+            server->ops.timer_cancel(server->ops.context, SERVER_TIMER_START_RETRY);
+        }
     }
 }
 
@@ -193,7 +284,7 @@ static server_status_t handle_rx(server_t *server, const server_event_t *event)
 
     switch (message->type) {
     case PROTOCOL_ACK:
-        handle_ack(sta, message->body.acked_type);
+        handle_ack(server, sta, message->body.acked_type);
         break;
     case PROTOCOL_TEST_DATA:
         handle_data(server, sta, event);
@@ -246,6 +337,8 @@ server_status_t server_handle_event(server_t *server, const server_event_t *even
                 ? SERVER_OK : SERVER_FATAL;
         }
         break;
+    case SERVER_EVENT_START_RETRY_TICK:
+        return start_retry_tick(server);
     }
     return SERVER_OK;
 }

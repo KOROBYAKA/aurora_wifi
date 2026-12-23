@@ -2,10 +2,10 @@
 
 //Initialize network configuration
 const net_conf net_config = {
-    .server_ip = "", // Set to the measurement server's IPv4 address.
+    .server_ip = "192.168.4.1", // Set to the measurement server's IPv4 address.
     .server_port = 8080,
     .local_port = 5050,
-    .sta_tag = 0,
+    .sta_tag = 21,
 };
 
 //Wi-Fi configuration for station mode

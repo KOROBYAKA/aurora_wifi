@@ -12,6 +12,9 @@
 #define MONO_START (MONO_BASE + (uint64_t)START_DELAY_MS * NS_PER_MS)
 #define MONO_END (MONO_START + DURATION * SECOND)
 #define MONO_CUTOFF (MONO_END + GRACE)
+#define RETRY_INTERVAL_MS 50u
+#define RETRY_SAFETY_MS 50u
+#define MONO_FIRST_RETRY (MONO_BASE + (uint64_t)RETRY_INTERVAL_MS * NS_PER_MS)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 enum { DURATION = 2, RATE = 73, PACKET_SIZE = 64, DATA_HEADER = 17 };
@@ -38,14 +41,13 @@ typedef struct {
 
 typedef struct {
     uint64_t mono_ns;
-    bool fail_broadcast_start;
     bool fail_broadcast_reinit;
-    size_t broadcast_count;
-    size_t start_broadcast_count;
+    size_t broadcast_count;      /* REINIT (only broadcast under the current protocol). */
+    size_t start_unicast_count;  /* START_TEST unicast retries. */
     tx_t last_broadcast;
-    tx_t tx[32];
+    tx_t tx[128];
     size_t tx_count;
-    uint64_t deadline[SERVER_TIMER_RX_CUTOFF + 1]; /* Zero means disarmed. */
+    uint64_t deadline[SERVER_TIMER_START_RETRY + 1]; /* Zero means disarmed. */
     server_sta_t results[4];
     size_t result_count;
     size_t finish_count;
@@ -67,6 +69,9 @@ static bool send_unicast(void *context, server_endpoint_t to, const uint8_t *byt
     tx->to = to;
     tx->size = size;
     memcpy(tx->bytes, bytes, size);
+    if (size >= 2 && bytes[1] == PROTOCOL_START_TEST) {
+        ++m->start_unicast_count;
+    }
     return true;
 }
 
@@ -77,10 +82,6 @@ static bool send_broadcast(void *context, uint16_t port, const uint8_t *bytes, s
     ++m->broadcast_count;
     m->last_broadcast.size = size;
     memcpy(m->last_broadcast.bytes, bytes, size);
-    if (bytes[1] == PROTOCOL_START_TEST) {
-        ++m->start_broadcast_count;
-        return !m->fail_broadcast_start;
-    }
     if (bytes[1] == PROTOCOL_REINIT) {
         return !m->fail_broadcast_reinit;
     }
@@ -128,13 +129,15 @@ static void init(fixture_t *f, size_t count, uint32_t delay_ms)
     const server_config_t config = {
         .expected_sta_count = count, .start_delay_ms = delay_ms,
         .duration_s = DURATION, .packet_rate_hz = RATE,
-        .packet_size_bytes = PACKET_SIZE, .rx_grace_ns = GRACE
+        .packet_size_bytes = PACKET_SIZE, .rx_grace_ns = GRACE,
+        .start_retry_interval_ms = RETRY_INTERVAL_MS,
+        .start_retry_safety_ms = RETRY_SAFETY_MS
     };
     CHECK(server_init(&f->server, &ops, &config, f->storage, ARRAY_SIZE(f->storage)) == SERVER_OK);
     CHECK(server_get_state(&f->server) == SERVER_WAITING_FOR_ALL_STA);
-    CHECK(f->mock.broadcast_count == 1 && f->mock.start_broadcast_count == 0);
+    CHECK(f->mock.broadcast_count == 1 && f->mock.start_unicast_count == 0);
     CHECK(f->mock.tx_count == 0);
-    /* First broadcast must have been REINIT. */
+    /* The only broadcast is REINIT. */
     CHECK(f->mock.last_broadcast.bytes[1] == PROTOCOL_REINIT);
 }
 
@@ -217,31 +220,38 @@ static void register_sta(fixture_t *f, server_endpoint_t from)
     expect_ack(f, at, from, PROTOCOL_REG_REQ);
 }
 
-static void expect_start_broadcast(const fixture_t *f)
+/* Decode a cached TX frame as a START_TEST and check test parameters. The
+ * start_delay_ms field is decremented each retry, so we only assert it's
+ * positive and at most the configured maximum. */
+static void expect_start_test_tx(const fixture_t *f, size_t at, server_endpoint_t to)
 {
-    CHECK(f->mock.start_broadcast_count == 1);
-    const tx_t *tx = &f->mock.last_broadcast;
+    CHECK(at < f->mock.tx_count);
+    const tx_t *tx = &f->mock.tx[at];
+    CHECK(same_endpoint(tx->to, to) && tx->size == PROTOCOL_START_TEST_SIZE);
     protocol_message_t decoded;
-    CHECK(tx->size == PROTOCOL_START_TEST_SIZE);
     CHECK(protocol_decode(tx->bytes, tx->size, &decoded));
     CHECK(decoded.type == PROTOCOL_START_TEST);
     const protocol_start_test_t *start = &decoded.body.start_test;
-    CHECK(start->start_delay_ms == START_DELAY_MS && start->duration_s == DURATION);
-    CHECK(start->packet_rate_hz == RATE && start->packet_size_bytes == PACKET_SIZE);
+    CHECK(start->duration_s == DURATION && start->packet_rate_hz == RATE &&
+          start->packet_size_bytes == PACKET_SIZE);
+    CHECK(start->start_delay_ms > 0 && start->start_delay_ms <= START_DELAY_MS);
 }
 
-/* Register the final STA, which triggers the single START_TEST broadcast. */
-static void complete_registration(fixture_t *f, server_endpoint_t last_station, size_t count)
+/* Register the final STA; this arms both deadlines and fires the first
+ * round-robin START_TEST unicast immediately (to stations[0]). */
+static void complete_registration(fixture_t *f, server_endpoint_t last_station)
 {
     size_t at = f->mock.tx_count;
     control(f, last_station, PROTOCOL_REG_REQ);
-    CHECK(f->mock.tx_count == at + 1);
+    /* One REG_REQ ACK followed by one START_TEST unicast to stations[0]. */
+    CHECK(f->mock.tx_count == at + 2);
     expect_ack(f, at, last_station, PROTOCOL_REG_REQ);
     CHECK(server_get_state(&f->server) == SERVER_ARMED);
-    expect_start_broadcast(f);
+    CHECK(f->mock.start_unicast_count == 1);
+    expect_start_test_tx(f, at + 1, f->storage[0].endpoint);
     CHECK(f->mock.deadline[SERVER_TIMER_START] == MONO_START);
     CHECK(f->mock.deadline[SERVER_TIMER_RX_CUTOFF] == MONO_CUTOFF);
-    (void)count;
+    CHECK(f->mock.deadline[SERVER_TIMER_START_RETRY] == MONO_FIRST_RETRY);
 }
 
 static void expect_result(const server_sta_t *sta, server_endpoint_t endpoint,
@@ -268,6 +278,7 @@ static void expect_finished_silence(fixture_t *f)
     data(f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 99, 0);
     dispatch(f, (server_event_t){ .type = SERVER_EVENT_START_TIME_REACHED });
     dispatch(f, (server_event_t){ .type = SERVER_EVENT_RX_CUTOFF });
+    dispatch(f, (server_event_t){ .type = SERVER_EVENT_START_RETRY_TICK });
     CHECK(f->mock.tx_count == sends);
     CHECK(f->mock.broadcast_count == broadcasts);
     for (size_t i = 0; i < f->mock.result_count; ++i) {
@@ -286,9 +297,9 @@ static void test_one_sta(bool ack_before_start)
     control(&f, wrong_port, PROTOCOL_REG_REQ);
     registry(&f, 0);
     CHECK(f.mock.tx_count == 0 && server_get_state(&f.server) == SERVER_WAITING_FOR_ALL_STA);
-    CHECK(f.mock.start_broadcast_count == 0);
+    CHECK(f.mock.start_unicast_count == 0);
 
-    complete_registration(&f, a, 1);
+    complete_registration(&f, a);
     const server_sta_t *sta = registry(&f, 1);
     CHECK(sta->registered && same_endpoint(sta->endpoint, a));
     CHECK(!sta->start_acked && !sta->has_report && sta->received_count == 0);
@@ -304,6 +315,8 @@ static void test_one_sta(bool ack_before_start)
     if (ack_before_start) {
         ack(&f, a, PROTOCOL_START_TEST);
         CHECK(sta->start_acked);
+        /* Last ACK cancels the retry timer. */
+        CHECK(f.mock.deadline[SERVER_TIMER_START_RETRY] == 0);
     }
 
     /* Data arriving in ARMED before nominal start is drained per spec. */
@@ -317,19 +330,18 @@ static void test_one_sta(bool ack_before_start)
         ack(&f, a, PROTOCOL_START_TEST);
         CHECK(sta->start_acked);
     }
-    /* No retry timer is involved; idempotent re-ACKs do not affect TX count. */
+    /* Idempotent re-ACKs do not affect TX count. */
     ack(&f, a, PROTOCOL_START_TEST);
     CHECK(f.mock.tx_count == at);
 
     data(&f, unknown, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 11, 0);
     data(&f, wrong_port, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 11, 0xff);
-    data(&f, a, PACKET_SIZE - DATA_HEADER + 1, PACKET_SIZE, UINT64_C(1), 11, 0);  /* length/size mismatch */
-    data(&f, a, 0, DATA_HEADER - 1, UINT64_C(1), 11, 0);  /* smaller than header */
-    data(&f, a, 0, DATA_HEADER + 1, UINT64_C(1), 11, 0);  /* length ≠ padding */
-    data(&f, a, 0, DATA_HEADER, UINT64_C(1), 11, 0);      /* smaller than configured packet size */
-    data(&f, a, PACKET_SIZE + 1 - DATA_HEADER, PACKET_SIZE + 1, UINT64_C(1), 11, 0); /* larger than configured */
+    data(&f, a, PACKET_SIZE - DATA_HEADER + 1, PACKET_SIZE, UINT64_C(1), 11, 0);
+    data(&f, a, 0, DATA_HEADER - 1, UINT64_C(1), 11, 0);
+    data(&f, a, 0, DATA_HEADER + 1, UINT64_C(1), 11, 0);
+    data(&f, a, 0, DATA_HEADER, UINT64_C(1), 11, 0);
+    data(&f, a, PACKET_SIZE + 1 - DATA_HEADER, PACKET_SIZE + 1, UINT64_C(1), 11, 0);
     CHECK(sta->received_count == 1);
-    /* TX TSF is not used to gate dispatch. */
     data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_MAX, 12, 0);
     CHECK(sta->received_count == 2);
 
@@ -340,7 +352,6 @@ static void test_one_sta(bool ack_before_start)
     CHECK(f.mock.tx_count == at && !sta->has_report);
     report(&f, a, 9, 6);
     report(&f, a, 9, 6);
-    /* Conflicting duplicates are ignored, no extra ACK. */
     report(&f, a, 8, 6);
     report(&f, a, 9, 7);
     report(&f, a, 9, 10);
@@ -355,7 +366,6 @@ static void test_one_sta(bool ack_before_start)
     CHECK(f.mock.finish_count == 0);
     f.mock.mono_ns = MONO_CUTOFF;
     if (ack_before_start) {
-        /* Dispatch at cutoff is too late even before the cutoff event. */
         data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 14, 0xff);
         CHECK(sta->received_count == 3);
     } else {
@@ -371,13 +381,23 @@ static void test_multiple_sta_complete(void)
     fixture_t f;
     init(&f, 2, START_DELAY_MS);
     register_sta(&f, a);
-    complete_registration(&f, b, 2);
+    complete_registration(&f, b);
     const server_sta_t *stations = registry(&f, 2);
+
+    /* First unicast on registration completion goes to stations[0] (= a). */
+    /* Advance time and fire a retry tick; should target the other unacked (b). */
+    f.mock.mono_ns = MONO_FIRST_RETRY;
+    size_t at = f.mock.tx_count;
+    timeout(&f, SERVER_TIMER_START_RETRY, SERVER_EVENT_START_RETRY_TICK);
+    CHECK(f.mock.tx_count == at + 1);
+    expect_start_test_tx(&f, at, b.ipv4 == stations[0].endpoint.ipv4 ? a : b);
 
     ack(&f, b, PROTOCOL_START_TEST);
     CHECK(server_get_state(&f.server) == SERVER_ARMED);
     ack(&f, a, PROTOCOL_START_TEST);
     CHECK(server_get_state(&f.server) == SERVER_ARMED);
+    /* With all STAs acked, the retry timer is disarmed. */
+    CHECK(f.mock.deadline[SERVER_TIMER_START_RETRY] == 0);
 
     f.mock.mono_ns = MONO_START - 1;
     timeout(&f, SERVER_TIMER_START, SERVER_EVENT_START_TIME_REACHED);
@@ -393,7 +413,7 @@ static void test_multiple_sta_complete(void)
     CHECK(stations[0].received_count == 1 && stations[1].received_count == 1);
 
     f.mock.mono_ns = MONO_END;
-    const size_t at = f.mock.tx_count;
+    at = f.mock.tx_count;
     report(&f, b, 1, 1);
     report(&f, a, 2, 1);
     expect_ack(&f, at, b, PROTOCOL_TEST_DONE);
@@ -417,17 +437,11 @@ static void test_incomplete_results(void)
     init(&f, 3, START_DELAY_MS);
     register_sta(&f, a);
     register_sta(&f, b);
-    complete_registration(&f, c, 3);
+    complete_registration(&f, c);
     const server_sta_t *stations = registry(&f, 3);
     CHECK(stations[0].endpoint.ipv4 == a.ipv4);
     CHECK(stations[1].endpoint.ipv4 == b.ipv4);
     CHECK(stations[2].endpoint.ipv4 == c.ipv4);
-
-    /* START_TEST is sent once and never retransmitted. */
-    CHECK(f.mock.start_broadcast_count == 1);
-    f.mock.mono_ns = MONO_START;
-    timeout(&f, SERVER_TIMER_START, SERVER_EVENT_START_TIME_REACHED);
-    CHECK(f.mock.start_broadcast_count == 1);
 
     /* a: data but no ACK(START_TEST), no report. */
     data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 1, 0);
@@ -454,23 +468,31 @@ static void test_incomplete_results(void)
     expect_finished_silence(&f);
 }
 
-static void test_broadcast_failure_aborts(void)
+/* Retries stop when the remaining time to the absolute start deadline falls
+ * below the safety margin; STAs that never acked stay start_acked=false. */
+static void test_retry_stops_at_safety_margin(void)
 {
-    /* Local broadcast failure of START_TEST aborts the experiment (SERVER_FATAL
-     * on the event; no further START_TEST is sent). */
     fixture_t f;
-    init(&f, 1, START_DELAY_MS);
-    f.mock.fail_broadcast_start = true;
-    CHECK(server_handle_event(&f.server, &(server_event_t){
-        .type = SERVER_EVENT_RX_MESSAGE,
-        .rx = { .message.type = PROTOCOL_REG_REQ, .source = a,
-                .payload_size = PROTOCOL_HEADER_SIZE }
-    }) == SERVER_FATAL);
-    CHECK(f.mock.start_broadcast_count == 1);
-    /* No timers were armed. */
-    for (size_t j = 0; j < ARRAY_SIZE(f.mock.deadline); ++j) {
-        CHECK(f.mock.deadline[j] == 0);
-    }
+    init(&f, 2, START_DELAY_MS);
+    register_sta(&f, a);
+    complete_registration(&f, b);
+
+    /* Advance to just inside the safety window from the absolute start. */
+    f.mock.mono_ns = MONO_START - (uint64_t)RETRY_SAFETY_MS * NS_PER_MS;
+    const size_t tx_before = f.mock.tx_count;
+    timeout(&f, SERVER_TIMER_START_RETRY, SERVER_EVENT_START_RETRY_TICK);
+    /* No unicast sent, retry timer stays disarmed. */
+    CHECK(f.mock.tx_count == tx_before);
+    CHECK(f.mock.deadline[SERVER_TIMER_START_RETRY] == 0);
+
+    /* Progress to run anyway; STAs that never acked carry start_acked=false. */
+    f.mock.mono_ns = MONO_START;
+    timeout(&f, SERVER_TIMER_START, SERVER_EVENT_START_TIME_REACHED);
+    CHECK(server_get_state(&f.server) == SERVER_RUNNING);
+    f.mock.mono_ns = MONO_CUTOFF;
+    timeout(&f, SERVER_TIMER_RX_CUTOFF, SERVER_EVENT_RX_CUTOFF);
+    CHECK(f.mock.result_count == 2);
+    CHECK(!f.mock.results[0].start_acked && !f.mock.results[1].start_acked);
 }
 
 static void test_deadline_overflow(void)
@@ -479,8 +501,8 @@ static void test_deadline_overflow(void)
         uint32_t delay_ms;
         uint64_t mono_ns;
     } cases[] = {
-        { UINT32_MAX, UINT64_MAX - 1000 },                /* start overflow */
-        { START_DELAY_MS, UINT64_MAX - START_DELAY_MS * NS_PER_MS - 100 }, /* end overflow */
+        { UINT32_MAX, UINT64_MAX - 1000 },
+        { START_DELAY_MS, UINT64_MAX - START_DELAY_MS * NS_PER_MS - 100 },
     };
     for (size_t i = 0; i < ARRAY_SIZE(cases); ++i) {
         fixture_t f;
@@ -491,14 +513,14 @@ static void test_deadline_overflow(void)
             .rx = { .message.type = PROTOCOL_REG_REQ, .source = a,
                     .payload_size = PROTOCOL_HEADER_SIZE }
         }) == SERVER_FATAL);
-        CHECK(f.mock.start_broadcast_count == 0);
+        CHECK(f.mock.start_unicast_count == 0);
     }
 }
 
+/* Local submission failure of REINIT in server_init aborts initialization
+ * (SERVER_FATAL) without arming timers or emitting any START_TEST. */
 static void test_reinit_broadcast_failure(void)
 {
-    /* Local submission failure of REINIT in server_init aborts initialization
-     * (SERVER_FATAL) without arming timers or retransmitting. */
     fixture_t f = { .mock = { .mono_ns = MONO_BASE, .fail_broadcast_reinit = true } };
     const server_ops_t ops = {
         .context = &f.mock, .send_unicast = send_unicast, .send_broadcast = send_broadcast,
@@ -509,15 +531,17 @@ static void test_reinit_broadcast_failure(void)
     const server_config_t config = {
         .expected_sta_count = 1, .start_delay_ms = START_DELAY_MS,
         .duration_s = DURATION, .packet_rate_hz = RATE,
-        .packet_size_bytes = PACKET_SIZE, .rx_grace_ns = GRACE
+        .packet_size_bytes = PACKET_SIZE, .rx_grace_ns = GRACE,
+        .start_retry_interval_ms = RETRY_INTERVAL_MS,
+        .start_retry_safety_ms = RETRY_SAFETY_MS
     };
     CHECK(server_init(&f.server, &ops, &config, f.storage, ARRAY_SIZE(f.storage))
           == SERVER_FATAL);
-    /* Exactly one broadcast attempt was made (the REINIT), and it carried the
-     * REINIT id. No START_TEST was emitted and no timer was armed. */
+    /* Exactly one broadcast was attempted (the REINIT) and it carried the REINIT id.
+     * No START_TEST unicast fired and no timer was armed. */
     CHECK(f.mock.broadcast_count == 1);
     CHECK(f.mock.last_broadcast.bytes[1] == PROTOCOL_REINIT);
-    CHECK(f.mock.start_broadcast_count == 0);
+    CHECK(f.mock.start_unicast_count == 0);
     for (size_t j = 0; j < ARRAY_SIZE(f.mock.deadline); ++j) {
         CHECK(f.mock.deadline[j] == 0);
     }
@@ -534,12 +558,12 @@ static void test_init_rejects_invalid_config(void)
         .experiment_finished = experiment_finished
     };
     const server_config_t bad[] = {
-        { 0, START_DELAY_MS, DURATION, RATE, PACKET_SIZE, GRACE }, /* no STAs */
-        { 3, START_DELAY_MS, DURATION, RATE, PACKET_SIZE, GRACE }, /* exceeds capacity */
-        { 1, 0, DURATION, RATE, PACKET_SIZE, GRACE },              /* zero delay */
-        { 1, START_DELAY_MS, 0, RATE, PACKET_SIZE, GRACE },        /* zero duration */
-        { 1, START_DELAY_MS, DURATION, 0, PACKET_SIZE, GRACE },    /* zero rate */
-        { 1, START_DELAY_MS, DURATION, RATE, 16, GRACE },          /* bad packet size */
+        { 0, START_DELAY_MS, DURATION, RATE, PACKET_SIZE, GRACE, 0, 0 },
+        { 3, START_DELAY_MS, DURATION, RATE, PACKET_SIZE, GRACE, 0, 0 },
+        { 1, 0, DURATION, RATE, PACKET_SIZE, GRACE, 0, 0 },
+        { 1, START_DELAY_MS, 0, RATE, PACKET_SIZE, GRACE, 0, 0 },
+        { 1, START_DELAY_MS, DURATION, 0, PACKET_SIZE, GRACE, 0, 0 },
+        { 1, START_DELAY_MS, DURATION, RATE, 16, GRACE, 0, 0 },
     };
     for (size_t i = 0; i < ARRAY_SIZE(bad); ++i) {
         CHECK(server_init(&s, &ops, &bad[i], storage, ARRAY_SIZE(storage)) == SERVER_FATAL);
@@ -551,6 +575,8 @@ static void test_default_config(void)
     const server_config_t cfg = server_default_config();
     CHECK(cfg.start_delay_ms == SERVER_DEFAULT_START_DELAY_MS);
     CHECK(cfg.rx_grace_ns == SERVER_DEFAULT_RX_GRACE_NS);
+    CHECK(cfg.start_retry_interval_ms == SERVER_DEFAULT_START_RETRY_INTERVAL_MS);
+    CHECK(cfg.start_retry_safety_ms == SERVER_DEFAULT_START_RETRY_SAFETY_MS);
 }
 
 int main(void)
@@ -563,8 +589,8 @@ int main(void)
     test_multiple_sta_complete();
     test_name = "multiple STAs / incomplete results";
     test_incomplete_results();
-    test_name = "broadcast failure aborts";
-    test_broadcast_failure_aborts();
+    test_name = "retry stops at safety margin";
+    test_retry_stops_at_safety_margin();
     test_name = "REINIT broadcast failure aborts init";
     test_reinit_broadcast_failure();
     test_name = "deadline overflow";

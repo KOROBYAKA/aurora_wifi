@@ -650,9 +650,18 @@ static void rejects_invalid_and_out_of_state(void)
     arm_test(&f, config);
     f.mock.send_ok = true;
     duplicate_start(&f);
-    /* Conflicting duplicates are ignored, no new preparation. */
+    /* A duplicate differing only in start_delay_ms is re-ACKed — server
+     * unicast retries carry a shrinking remaining-delay each firing, but the
+     * STA's local deadline is locked to the first accept and must not change. */
+    at = f.mock.count;
+    const protocol_start_test_t delay_only_change = { START_DELAY_MS + 1, DURATION_S, 1000, 256 };
+    RX(&f, start_message(delay_only_change));
+    CALLS(&f, at, TX);
+    TX_IS(&f, at, ack_start);
+    STATE(&f, CLIENT_PROTOCOL_ARMED);
+
+    /* Conflicting duplicates (different test parameters) are ignored, no new preparation. */
     const protocol_start_test_t different[] = {
-        { START_DELAY_MS + 1, DURATION_S, 1000, 256 },
         { START_DELAY_MS, DURATION_S + 1, 1000, 256 },
         { START_DELAY_MS, DURATION_S, 1001, 256 },
         { START_DELAY_MS, DURATION_S, 1000, 257 },

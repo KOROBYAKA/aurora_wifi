@@ -108,7 +108,11 @@ static client_status_t handle_retry(client_t *client)
 
 static bool same_config(const protocol_start_test_t *a, const protocol_start_test_t *b)
 {
-    return a->start_delay_ms == b->start_delay_ms && a->duration_s == b->duration_s &&
+    /* Compare the test parameters only; start_delay_ms is intentionally
+     * excluded so unicast retries carrying a shrinking remaining-delay still
+     * re-ACK against the originally accepted test. The STA's local deadline
+     * is already locked to the first accept and does not change. */
+    return a->duration_s == b->duration_s &&
         a->packet_rate_hz == b->packet_rate_hz && a->packet_size_bytes == b->packet_size_bytes;
 }
 

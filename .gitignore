@@ -1,0 +1,22 @@
+# ESP-IDF firmware build output
+firmware/build/
+firmware/managed_components/
+firmware/dependencies.lock
+firmware/sdkconfig.old
+
+# Host-tool build output
+measurement_server/build/
+protocol/build/
+
+# Packet captures (including the common .pcpng typo)
+*.pcapng
+*.pcap
+*.pcpng
+
+# Experiment CSV outputs in the repo root
+/test*.csv
+/test_monitor.csv
+
+# Captured per-run data directories under results/ (analysis scripts stay tracked)
+/results/*/
+/results/*.png

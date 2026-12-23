@@ -1,0 +1,12 @@
+{
+  "name": "esp-idf",
+  "image": "docker.io/espressif/idf:v6.1.1",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "espressif.esp-idf-extension",
+        "ms-vscode.cpptools"
+      ]
+    }
+  }
+}

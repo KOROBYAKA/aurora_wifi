@@ -9,6 +9,8 @@ extern "C" {
 
 #define SERVER_DEFAULT_START_DELAY_MS UINT32_C(2000)
 #define SERVER_DEFAULT_RX_GRACE_NS UINT64_C(2000000000)
+#define SERVER_DEFAULT_START_RETRY_INTERVAL_MS UINT32_C(50)
+#define SERVER_DEFAULT_START_RETRY_SAFETY_MS UINT32_C(50)
 
 typedef enum {
     SERVER_OK,
@@ -29,6 +31,13 @@ typedef struct {
     uint16_t packet_rate_hz;
     uint16_t packet_size_bytes;
     uint64_t rx_grace_ns;
+    /* Interval between round-robin START_TEST unicast retries, in ms. Zero
+     * selects SERVER_DEFAULT_START_RETRY_INTERVAL_MS. */
+    uint32_t start_retry_interval_ms;
+    /* Stop retrying when the remaining delay to the absolute start deadline
+     * drops below this many ms; those STAs are marked as not acked. Zero
+     * selects SERVER_DEFAULT_START_RETRY_SAFETY_MS. */
+    uint32_t start_retry_safety_ms;
 } server_config_t;
 
 typedef struct {
@@ -47,13 +56,15 @@ typedef struct {
 
 typedef enum {
     SERVER_TIMER_START,
-    SERVER_TIMER_RX_CUTOFF
+    SERVER_TIMER_RX_CUTOFF,
+    SERVER_TIMER_START_RETRY
 } server_timer_t;
 
 typedef enum {
     SERVER_EVENT_RX_MESSAGE,
     SERVER_EVENT_START_TIME_REACHED,
-    SERVER_EVENT_RX_CUTOFF
+    SERVER_EVENT_RX_CUTOFF,
+    SERVER_EVENT_START_RETRY_TICK
 } server_event_type_t;
 
 typedef struct {
@@ -100,6 +111,8 @@ typedef struct {
     uint64_t test_end_deadline_ns;
     uint64_t rx_cutoff_deadline_ns;
     uint8_t start_message[PROTOCOL_START_TEST_SIZE];
+    /* Round-robin cursor into stations[] for START_TEST unicast retries. */
+    size_t start_retry_cursor;
 } server_t;
 
 /* Set default timing; caller must fill in STA count and test parameters. */

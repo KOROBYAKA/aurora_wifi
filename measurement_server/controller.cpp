@@ -21,9 +21,10 @@ namespace {
 constexpr std::int64_t ns_per_second = 1000000000;
 constexpr std::uint64_t ns_per_millisecond = 1000000;
 constexpr std::array timer_events{
-    SERVER_EVENT_START_TIME_REACHED, SERVER_EVENT_RX_CUTOFF
+    SERVER_EVENT_START_TIME_REACHED, SERVER_EVENT_RX_CUTOFF,
+    SERVER_EVENT_START_RETRY_TICK
 };
-static_assert(timer_events.size() == 2);
+static_assert(timer_events.size() == 3);
 
 const char* state_name(server_state_t state) noexcept
 {
@@ -330,8 +331,9 @@ void Controller::dispatch(const server_event_t& event)
         std::clog << "Server state: " << state_name(previous) << " -> " << state_name(current)
                   << '\n';
         if (previous == SERVER_WAITING_FOR_ALL_STA && current == SERVER_ARMED) {
-            std::clog << "START_TEST broadcast sent (start_delay_ms="
-                      << config.protocol_config.start_delay_ms << ")\n";
+            std::clog << "START_TEST unicast retries started (start_delay_ms="
+                      << config.protocol_config.start_delay_ms << ", retry_interval_ms="
+                      << config.protocol_config.start_retry_interval_ms << ")\n";
         }
     }
 }
