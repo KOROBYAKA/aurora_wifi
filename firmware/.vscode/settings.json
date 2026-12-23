@@ -22,7 +22,7 @@
   "idf.openOcdConfigs": [
     "board/esp32c6-builtin.cfg"
   ],
-  "idf.port": "detect",
+  "idf.port": "/dev/ttyACM0",
   "idf.currentSetup": "/opt/esp/idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32c6"
@@ -32,5 +32,6 @@
     "--background-index",
     "--query-driver=**",
     "--compile-commands-dir=/home/koka/job/aurora/aurora_wifi/firmware/build"
-  ]
+  ],
+  "idf.flashType": "UART"
 }
