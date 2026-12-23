@@ -1,0 +1,8 @@
+{
+  "folders": [
+    { "path": ".." }
+  ],
+  "settings": {
+    "idf.projectDir": "${workspaceFolder}/firmware"
+  }
+}

@@ -1,4 +1,32 @@
 {
-    "idf.currentSetup": "/opt/esp/idf",
-    "cmake.sourceDirectory": "/workspaces/aurora_wifi/firmware"
+    "idf.extensionActivationMode": "always",
+    "idf.currentSetup": "/home/koka/.espressif/v6.1.1/esp-idf",
+    "idf.cmakeCompilerArgs": [
+        "-G", "Ninja",
+        "-DPYTHON_DEPS_CHECKED=1",
+        "-DESP_PLATFORM=1",
+        "-S", "${workspaceFolder}/firmware"
+    ],
+    "idf.buildPath": "${workspaceFolder}/firmware/build",
+    "idf.sdkconfigFilePath": "${workspaceFolder}/firmware/sdkconfig",
+    "idf.port": "/dev/ttyACM0",
+    "idf.flashType": "UART",
+    "idf.openOcdConfigs": ["board/esp32c6-builtin.cfg"],
+    "idf.customExtraVars": {
+        "IDF_TARGET": "esp32c6"
+    },
+    "cmake.sourceDirectory": "/workspaces/aurora_wifi/firmware",
+    "clangd.path": "/home/koka/.espressif/tools/esp-clangd/esp-21.1.3_20260408/esp-clangd/bin/clangd",
+    "clangd.arguments": [
+      "--background-index",
+      "--query-driver=**",
+      "--compile-commands-dir=/home/koka/job/aurora/aurora_wifi/firmware/build"
+    ],
+    "python-envs.pythonProjects": [
+        {
+            "path": ".",
+            "envManager": "ms-python.python:system",
+            "packageManager": "ms-python.python:pip"
+        }
+    ]
 }
