@@ -39,9 +39,8 @@ private:
 
     static bool network_init(void*) noexcept;
     static bool send_control(void*, client_endpoint_t, const uint8_t*, size_t) noexcept;
-    static bool ptp_start(void*) noexcept;
     static uint64_t monotonic_now_ns(void*) noexcept;
-    static bool synchronized_now_ns(void*, int64_t*) noexcept;
+    static bool clock_sample(void*, protocol_clock_sample_t*) noexcept;
     static bool timer_arm(void*, client_timer_t, uint64_t) noexcept;
     static void timer_cancel(void*, client_timer_t) noexcept;
     static client_configure_result_t generator_configure(void*, const protocol_start_test_t*) noexcept;
@@ -56,7 +55,6 @@ private:
     std::optional<client_event_t> local_event;
     std::exception_ptr callback_error;
     bool completed = false;
-    bool ptp_ready = false;
 
     std::optional<protocol_start_test_t> generator_config;
     protocol_test_done_t counters{};

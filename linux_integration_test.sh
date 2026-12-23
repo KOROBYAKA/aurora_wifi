@@ -56,7 +56,6 @@ fi
 
 OUT=$(mktemp -d "$ROOT/results-linux-XXXXXXXX")
 BUILD_ROOT=
-CSV="$OUT/results.csv"
 LIMIT=$((DURATION + 45))
 # Clients start before the server and each can spend up to 5 seconds binding.
 CLIENT_LIMIT=$((LIMIT + 5 * N + 5))
@@ -83,7 +82,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'Logs and results: %s\n' "$OUT"
+printf 'Logs: %s\n' "$OUT"
 
 build() {
     local component=$1 log="$OUT/build-$1.log"
@@ -152,8 +151,9 @@ for ((i=1; i<=N; i++)); do
     fi
 done
 
+# Network namespaces share the same CLOCK_MONOTONIC time base.
 timeout --kill-after=2s "${LIMIT}s" ip netns exec "$SERVER_NS" "$SERVER" \
-    -n "$N" -d "$DURATION" -f "$RATE" -s "$SIZE" -o "$CSV" \
+    --simulate-tsf -n "$N" -d "$DURATION" -f "$RATE" -s "$SIZE" \
     >"$OUT/server.log" 2>&1 &
 pids[0]=$!
 
@@ -177,13 +177,20 @@ for ((i=1; i<=N; i++)); do
 done
 (( failed == 0 )) || exit 1
 
-# A successful run must have measurements from every STA, not just a header.
-if [[ ! -f $CSV ]] || ! awk -F, -v expected="$N" '
-    NR == 1 { header = ($0 == "sta_name,latency_ns,rx_test_time_ns,seq_id"); next }
-    NF == 4 && $1 != "" { if (!seen[$1]++) stations++ }
-    END { exit !(header && stations == expected) }
-' "$CSV"; then
-    echo "CSV missing, invalid, or missing measurements from some STAs: $CSV" >&2
+# Require measured packets and a nonempty TEST_DONE report from each expected STA.
+if ! awk -v expected="$N" -v prefix="${SERVER_IP%.*}." '
+    /[[:space:],:]received[[:space:]]*=[[:space:]]*[1-9][0-9]*([[:space:],]|$)/ &&
+    /[[:space:],:]submitted[[:space:]]*=[[:space:]]*[1-9][0-9]*([[:space:],]|$)/ {
+        sta = $1
+        sub(/:$/, "", sta)
+        measured[sta] = 1
+    }
+    END {
+        for (i = 1; i <= expected; i++)
+            if (!measured[prefix (i+1)]) exit 1
+    }
+' "$OUT/server.log"; then
+    echo "Missing measurements or nonempty TEST_DONE reports from some STAs; see $OUT/server.log" >&2
     exit 1
 fi
-printf 'Results: %s\n' "$CSV"
+printf 'Server and %d STA(s) completed; counts: %s/server.log\n' "$N" "$OUT"

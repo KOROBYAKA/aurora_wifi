@@ -33,7 +33,7 @@ typedef struct {
 } client_endpoint_t;
 
 typedef enum {
-    /* The adapter emits this only with IPv4 and usable association TSF. */
+    /* The adapter emits this only with Wi-Fi associated and a usable TSF. */
     CLIENT_EVENT_NETWORK_READY,
     CLIENT_EVENT_RX_MESSAGE,
     CLIENT_EVENT_RETRY_TIMEOUT,
@@ -48,6 +48,10 @@ typedef struct {
         struct {
             protocol_message_t message;
             client_endpoint_t source;
+            /* Local monotonic time sampled when the complete datagram was
+             * received; used to derive START_TEST deadlines. Ignored for
+             * other message types. */
+            uint64_t monotonic_ns;
         } rx;
         protocol_test_done_t final_counters;
     } data;
@@ -56,7 +60,7 @@ typedef struct {
 typedef enum {
     CLIENT_CONFIGURED,
     CLIENT_CONFIG_UNSUPPORTED, /* Platform limits reject the request; nothing prepared. */
-    CLIENT_CONFIG_FAILED      /* Local preparation failed; firmware must tear down. */
+    CLIENT_CONFIG_FAILED       /* Local preparation failed; firmware must tear down. */
 } client_configure_result_t;
 
 /*
@@ -70,8 +74,6 @@ typedef struct {
     bool (*send_control)(void *context, client_endpoint_t server,
                          const uint8_t *bytes, size_t size);
     uint64_t (*monotonic_now_ns)(void *context);
-    /* Return false if a usable paired sample is unavailable. */
-    bool (*clock_sample)(void *context, protocol_clock_sample_t *sample);
     /* Arm or replace the one-shot timer for this kind. */
     bool (*timer_arm)(void *context, client_timer_t timer, uint64_t deadline_ns);
     void (*timer_cancel)(void *context, client_timer_t timer);

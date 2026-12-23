@@ -10,10 +10,10 @@
 
 int main(int argc, char** argv)
 {
-    CLI::App app{"Wi-Fi measurement server"};
+    CLI::App app{"Wi-Fi measurement server (Protocol v3)"};
     try {
         auto args = parse_args(app, argc, argv);
-        ControllerConfig config{args.protocol_config, std::move(args.output_path), OutputFormat::CSV};
+        ControllerConfig config{args.protocol_config, std::move(args.interface)};
         Controller controller{std::move(config)};
         controller.work_loop();
         return EXIT_SUCCESS;

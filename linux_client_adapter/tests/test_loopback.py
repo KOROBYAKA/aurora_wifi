@@ -15,20 +15,24 @@ CLIENT = (LOOPBACK, 5050)
 BROADCAST = ("127.255.255.255", CLIENT[1])
 SERVER_PORT = 8080
 
-VERSION = 2
-REG_REQ, ACK, PTP_SYNC_DONE, START_TEST, TEST_DATA, TEST_DONE, REINIT = (
-    0x01, 0x02, 0x04, 0x06, 0x08, 0x09, 0x0C
+VERSION = 3
+REG_REQ, ACK, START_TEST, TEST_DATA, TEST_DONE, REINIT = (
+    0x01, 0x02, 0x06, 0x08, 0x09, 0x0C
 )
-START = struct.Struct("!BBqHHH")
-DATA = struct.Struct("!BBHIqB")
+START = struct.Struct("!BBQHHH")
+DATA = struct.Struct("!BBHIQB")
 DONE = struct.Struct("!BBQQ")
 MAX_PAYLOAD = 65507
 
-NS_PER_S = 1_000_000_000
-START_LEAD_NS = 1_250_000_000
-WINDOW_TOLERANCE_NS = 5_000_000
+US_PER_S = 1_000_000
+START_LEAD_US = 1_250_000
+WINDOW_TOLERANCE_US = 5_000
 RATE = 20
 IO_TIMEOUT = 4.0
+
+
+def simulated_tsf_us():
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1_000
 
 
 def control(msg_type, *body):
@@ -67,57 +71,55 @@ class LoopbackTest(unittest.TestCase):
             packet, source = self.server.recvfrom(65535)
         except socket.timeout:
             self.fail(f"timed out waiting for {expected}; adapter exit={self.adapter.poll()}")
-        received_ns = time.time_ns()
+        received_us = simulated_tsf_us()
         received_at = time.monotonic()
         self.assertEqual(source, CLIENT, f"unexpected source while waiting for {expected}")
-        return packet, received_ns, received_at
+        return packet, received_us, received_at
 
     def expect(self, msg_type, *body):
         expected = control(msg_type, *body)
         packet, _, _ = self.receive(expected.hex())
         self.assertEqual(packet, expected)
 
-    def register_and_sync(self):
+    def register(self):
         self.expect(REG_REQ)
         self.server.sendto(control(ACK, REG_REQ), CLIENT)
-        self.expect(PTP_SYNC_DONE)
-        self.server.sendto(control(ACK, PTP_SYNC_DONE), CLIENT)
 
-    def arm_test(self, start_ns, size):
-        self.server.sendto(START.pack(VERSION, START_TEST, start_ns, 1, RATE, size), CLIENT)
+    def arm_test(self, start_tsf_us, size):
+        self.server.sendto(START.pack(VERSION, START_TEST, start_tsf_us, 1, RATE, size), CLIENT)
         self.expect(ACK, START_TEST)
 
-    def collect_report(self, start_ns, size, tag):
-        end_ns = start_ns + NS_PER_S
+    def collect_report(self, start_tsf_us, size, tag):
+        end_tsf_us = start_tsf_us + US_PER_S
         deadline = time.monotonic() + IO_TIMEOUT
         timestamps = []
         while True:
-            packet, received_ns, received_at = self.receive("TEST_DATA or TEST_DONE", deadline)
+            packet, received_us, received_at = self.receive("TEST_DATA or TEST_DONE", deadline)
             if packet[:2] == control(TEST_DONE):
                 break
 
             self.assertEqual(packet[:2], control(TEST_DATA))
             self.assertEqual(len(packet), size)
-            _, _, padding, seq, tx_ns, packet_tag = DATA.unpack_from(packet)
+            _, _, padding, seq, tx_tsf_us, packet_tag = DATA.unpack_from(packet)
             self.assertEqual(padding, size - DATA.size)
             self.assertEqual(seq, len(timestamps))
             self.assertEqual(packet_tag, tag)
             self.assertFalse(any(packet[DATA.size:]), f"nonzero padding in packet {seq}")
-            self.assertGreaterEqual(tx_ns, start_ns - WINDOW_TOLERANCE_NS)
-            self.assertLess(tx_ns, end_ns + WINDOW_TOLERANCE_NS)
-            self.assertLessEqual(tx_ns, received_ns + WINDOW_TOLERANCE_NS)
-            self.assertLessEqual(received_ns - tx_ns, 500_000_000)
+            self.assertGreaterEqual(tx_tsf_us, start_tsf_us - WINDOW_TOLERANCE_US)
+            self.assertLess(tx_tsf_us, end_tsf_us + WINDOW_TOLERANCE_US)
+            self.assertLessEqual(tx_tsf_us, received_us + WINDOW_TOLERANCE_US)
+            self.assertLessEqual(received_us - tx_tsf_us, 500_000)
             if timestamps:
-                self.assertGreater(tx_ns, timestamps[-1])
-            timestamps.append(tx_ns)
+                self.assertGreater(tx_tsf_us, timestamps[-1])
+            timestamps.append(tx_tsf_us)
             self.assertLessEqual(len(timestamps), RATE + 1)
 
         # Leave room for missed send slots or delayed wakeups on a loaded host.
         self.assertGreaterEqual(len(timestamps), RATE - 4)
-        self.assertLessEqual(timestamps[0] - start_ns, 250_000_000)
-        self.assertLessEqual(end_ns - timestamps[-1], 250_000_000)
-        self.assertGreaterEqual(timestamps[-1] - timestamps[0], 700_000_000)
-        self.assertGreaterEqual(received_ns, end_ns - WINDOW_TOLERANCE_NS)
+        self.assertLessEqual(timestamps[0] - start_tsf_us, 250_000)
+        self.assertLessEqual(end_tsf_us - timestamps[-1], 250_000)
+        self.assertGreaterEqual(timestamps[-1] - timestamps[0], 700_000)
+        self.assertGreaterEqual(received_us, end_tsf_us - WINDOW_TOLERANCE_US)
         self.assertEqual(len(packet), DONE.size)
         _, _, generated, submitted = DONE.unpack(packet)
         self.assertEqual((generated, submitted), (len(timestamps), len(timestamps)))
@@ -131,10 +133,10 @@ class LoopbackTest(unittest.TestCase):
     def test_tagged_max_payload_and_completion_retry(self):
         tag = 0xA5
         self.start_adapter(tag=tag)
-        self.register_and_sync()
-        start_ns = time.time_ns() + START_LEAD_NS
-        self.arm_test(start_ns, MAX_PAYLOAD)
-        report, reported_at = self.collect_report(start_ns, MAX_PAYLOAD, tag)
+        self.register()
+        start_tsf_us = simulated_tsf_us() + START_LEAD_US
+        self.arm_test(start_tsf_us, MAX_PAYLOAD)
+        report, reported_at = self.collect_report(start_tsf_us, MAX_PAYLOAD, tag)
 
         # Drop the valid ACK. Neither a malformed ACK nor one from another
         # source port may stop the outstanding exchange.
@@ -150,17 +152,17 @@ class LoopbackTest(unittest.TestCase):
 
     def test_broadcast_reinit_clears_armed_test_and_default_tag(self):
         self.start_adapter(broadcast=True)
-        self.register_and_sync()
-        abandoned_start_ns = time.time_ns() + START_LEAD_NS
-        self.arm_test(abandoned_start_ns, 64)
+        self.register()
+        abandoned_start_us = simulated_tsf_us() + START_LEAD_US
+        self.arm_test(abandoned_start_us, 64)
 
         self.server.sendto(control(REINIT), BROADCAST)
-        self.register_and_sync()
+        self.register()
         # The abandoned start is before the replacement window. Any leaked
         # packets or final report from the old test must fail this exchange.
-        start_ns = max(time.time_ns() + START_LEAD_NS, abandoned_start_ns + 400_000_000)
-        self.arm_test(start_ns, DATA.size)
-        self.collect_report(start_ns, DATA.size, tag=0)
+        start_tsf_us = max(simulated_tsf_us() + START_LEAD_US, abandoned_start_us + 400_000)
+        self.arm_test(start_tsf_us, DATA.size)
+        self.collect_report(start_tsf_us, DATA.size, tag=0)
         self.ack_report_and_expect_exit()
 
 

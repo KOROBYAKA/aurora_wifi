@@ -11,7 +11,7 @@
 #define SECOND UINT64_C(1000000000)
 
 static const protocol_start_test_t config = {
-    .start_time_ns = INT64_MAX, /* The run gets its monotonic window from end_ns instead. */
+    .start_delay_ms = 2000, /* The run gets its monotonic window from end_ns. */
     .duration_s = 1,
     .packet_rate_hz = 3,
     .packet_size_bytes = TEST_DATA_MAX_PAYLOAD
@@ -19,7 +19,7 @@ static const protocol_start_test_t config = {
 
 typedef struct {
     uint64_t now, stamp_elapsed, submit_elapsed, last_submit_ns;
-    int64_t ptp_ns;
+    uint64_t stamp_value;
     bool have_stamp, submit_ok;
     unsigned stamps, attempts;
     size_t size;
@@ -32,7 +32,7 @@ static uint64_t monotonic_ns(void *context)
     return fake->now;
 }
 
-static bool timestamp_ns(void *context, int64_t *stamp)
+static bool timestamp_placeholder(void *context, uint64_t *stamp)
 {
     fake_io_t *fake = context;
     ++fake->stamps;
@@ -40,7 +40,7 @@ static bool timestamp_ns(void *context, int64_t *stamp)
     if (!fake->have_stamp) {
         return false;
     }
-    *stamp = fake->ptp_ns;
+    *stamp = fake->stamp_value;
     return true;
 }
 
@@ -60,13 +60,14 @@ static bool submit(void *context, const uint8_t *buffer, size_t size)
 
 static test_data_io_t make_io(fake_io_t *fake)
 {
-    return (test_data_io_t){fake, monotonic_ns, timestamp_ns, submit};
+    return (test_data_io_t){fake, monotonic_ns, timestamp_placeholder, submit};
 }
 
 static void test_payload_window_and_restart(void)
 {
     test_data_run_t run;
-    fake_io_t fake = {.now = SECOND - 1, .have_stamp = true, .submit_ok = true, .ptp_ns = -2};
+    fake_io_t fake = {.now = SECOND - 1, .have_stamp = true, .submit_ok = true,
+                      .stamp_value = UINT64_C(2)};
     const test_data_io_t io = make_io(&fake);
     uint8_t buffer[TEST_DATA_MAX_PAYLOAD + 1];
     memset(buffer, 0xa5, sizeof(buffer));
@@ -81,7 +82,7 @@ static void test_payload_window_and_restart(void)
     assert(fake.attempts == 1 && fake.stamps == 1 && fake.last_submit_ns == SECOND);
     assert(fake.size == TEST_DATA_MAX_PAYLOAD);
     assert(fake.data.length == TEST_DATA_MAX_PAYLOAD - PROTOCOL_TEST_DATA_HEADER_SIZE);
-    assert(fake.data.seq_id == 0 && fake.data.tx_timestamp_ns == -2 && fake.data.sta_tag == 0xe7);
+    assert(fake.data.seq_id == 0 && fake.data.tx_tsf_us == UINT64_C(2) && fake.data.sta_tag == 0xe7);
     for (size_t i = PROTOCOL_TEST_DATA_HEADER_SIZE; i < fake.size; ++i) {
         assert(buffer[i] == 0);
     }
@@ -93,9 +94,9 @@ static void test_payload_window_and_restart(void)
     assert(test_data_run_step(&run, &io, buffer, sizeof(buffer)) == TEST_DATA_WAITING);
     assert(fake.stamps == 1 && fake.attempts == 1);
     ++fake.now;
-    fake.ptp_ns = INT64_MAX;
+    fake.stamp_value = UINT64_MAX;
     assert(test_data_run_step(&run, &io, buffer, sizeof(buffer)) == TEST_DATA_PROGRESS);
-    assert(fake.data.seq_id == 1 && fake.data.tx_timestamp_ns == INT64_MAX);
+    assert(fake.data.seq_id == 1 && fake.data.tx_tsf_us == UINT64_MAX);
     assert(run.next_ns == SECOND + UINT64_C(666666667));
 
     fake.now = 2 * SECOND;
@@ -110,9 +111,9 @@ static void test_payload_window_and_restart(void)
     assert(test_data_run_start(&run, &header_only, 3, 4 * SECOND));
     assert(run.next_ns == 3 * SECOND && run.counters.generated == 0 && run.counters.submitted == 0);
     fake.now = 3 * SECOND;
-    fake.ptp_ns = INT64_MIN;
+    fake.stamp_value = UINT64_C(1) << 63;
     assert(test_data_run_step(&run, &io, buffer, header_only.packet_size_bytes) == TEST_DATA_PROGRESS);
-    assert(fake.data.seq_id == 0 && fake.data.tx_timestamp_ns == INT64_MIN && fake.data.sta_tag == 3);
+    assert(fake.data.seq_id == 0 && fake.data.tx_tsf_us == (UINT64_C(1) << 63) && fake.data.sta_tag == 3);
     assert(fake.size == PROTOCOL_TEST_DATA_HEADER_SIZE && fake.data.length == 0);
 }
 
@@ -121,7 +122,8 @@ static void test_skip_slots_and_failed_submit(void)
     protocol_start_test_t fast = config;
     fast.packet_rate_hz = TEST_DATA_MAX_RATE_HZ;
     test_data_run_t run;
-    fake_io_t fake = {.now = 3250000, .submit_elapsed = 750000, .have_stamp = true};
+    fake_io_t fake = {.now = 3250000, .submit_elapsed = 750000, .have_stamp = true,
+                      .stamp_value = UINT64_C(1)};
     const test_data_io_t io = make_io(&fake);
     uint8_t buffer[TEST_DATA_MAX_PAYLOAD];
     assert(test_data_run_start(&run, &fast, 0, SECOND));
@@ -152,7 +154,8 @@ static void test_skip_slots_and_failed_submit(void)
 static void test_missing_timestamp(void)
 {
     test_data_run_t run;
-    fake_io_t fake = {.stamp_elapsed = 400000000, .submit_ok = true};
+    fake_io_t fake = {.stamp_elapsed = 400000000, .submit_ok = true,
+                      .stamp_value = UINT64_C(7)};
     const test_data_io_t io = make_io(&fake);
     uint8_t buffer[TEST_DATA_MAX_PAYLOAD];
     assert(test_data_run_start(&run, &config, 0, SECOND));
@@ -174,7 +177,8 @@ static void test_missing_timestamp(void)
 static void test_deadline_crossings(void)
 {
     test_data_run_t run;
-    fake_io_t fake = {.now = SECOND - 1, .stamp_elapsed = 1, .have_stamp = true, .submit_ok = true};
+    fake_io_t fake = {.now = SECOND - 1, .stamp_elapsed = 1, .have_stamp = true,
+                      .submit_ok = true, .stamp_value = UINT64_C(3)};
     const test_data_io_t io = make_io(&fake);
     uint8_t buffer[TEST_DATA_MAX_PAYLOAD];
     assert(test_data_run_start(&run, &config, 0, SECOND));
@@ -224,7 +228,8 @@ static void test_validation_and_large_deadline(void)
     assert(test_data_config_supported(&limits));
     assert(test_data_run_start(&run, &limits, 0, UINT64_MAX));
     assert(run.next_ns == UINT64_MAX - UINT16_MAX * SECOND);
-    fake_io_t fake = {.now = UINT64_MAX - 1, .have_stamp = true, .submit_ok = true};
+    fake_io_t fake = {.now = UINT64_MAX - 1, .have_stamp = true, .submit_ok = true,
+                      .stamp_value = UINT64_C(5)};
     const test_data_io_t io = make_io(&fake);
     uint8_t buffer[TEST_DATA_MAX_PAYLOAD];
     assert(test_data_run_step(&run, &io, buffer, sizeof(buffer) - 1) == TEST_DATA_ERROR);

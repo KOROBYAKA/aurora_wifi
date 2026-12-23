@@ -54,7 +54,7 @@ static test_data_step_t advance_slot(test_data_run_t *run, uint64_t now)
 test_data_step_t test_data_run_step(test_data_run_t *run, const test_data_io_t *io,
                                    uint8_t *buffer, size_t capacity)
 {
-    if (!run || !io || !io->monotonic_ns || !io->timestamp_ns || !io->submit) {
+    if (!run || !io || !io->monotonic_ns || !io->timestamp_placeholder || !io->submit) {
         return TEST_DATA_ERROR;
     }
     const uint64_t now = io->monotonic_ns(io->context);
@@ -76,7 +76,7 @@ test_data_step_t test_data_run_step(test_data_run_t *run, const test_data_io_t *
             .sta_tag = run->tag
         }
     };
-    if (io->timestamp_ns(io->context, &message.body.test_data.tx_timestamp_ns)) {
+    if (io->timestamp_placeholder(io->context, &message.body.test_data.tx_tsf_us)) {
         const size_t size = protocol_encode(&message, buffer, capacity);
         if (io->monotonic_ns(io->context) >= run->end_ns) {
             return end_run(run);

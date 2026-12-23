@@ -30,7 +30,7 @@ std::uint32_t parse_ipv4(const std::string& value, const char* option, bool wild
 
 int main(int argc, char** argv)
 {
-    CLI::App app{"AURORA Linux measurement client (simulated PTP)"};
+    CLI::App app{"AURORA Linux measurement client (simulated TSF)"};
     std::string server_ip;
     std::string bind_ip = "0.0.0.0";
     int tag = 0;

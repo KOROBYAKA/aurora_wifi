@@ -1,64 +1,60 @@
-# Measurement Protocol v2.1
+# Measurement Protocol v3 — TSF
 
-Status: Draft — v2.1 specification.
+Status: normative implementation target for the TSF migration; code conformance is not yet verified. Both server and firmware must implement this same v3 wire contract. This is incompatible with v2.1.
 
-This revision extends v2.0 with the `PTP_SYNC` message for server-controlled resynchronization during a test. Existing message layouts are unchanged. Implementation conformance and integration testing must be verified separately.
+This document is the authoritative protocol contract. The message-layout diagram and migration tasks are supporting documents; if they disagree, follow this specification and report the discrepancy. Changes to message identifiers, field widths, units, byte offsets or timing semantics must be coordinated between endpoint owners. Use the shared codec in `protocol/`; do not implement a separate server or firmware wire format. See [Conformance tests and byte vectors](protocol_test_vectors.md).
 
 ## 1. Transport and parameters
 
 | Parameter | Value |
 |---|---|
 | Transport | UDP/IPv4 |
-| Protocol version | 2 (v2.1 specification) |
+| Protocol version | 3 |
 | Server UDP port | 8080 |
 | STA UDP port | 5050 |
 | Framing | One message per UDP datagram |
 | Application sockets | One per endpoint |
 | STA identification | Source IPv4 address |
 | Byte order | Big-endian |
-| Integer representation | `uN`: unsigned; `iN`: signed two's complement |
+| Integer representation | `uN`: unsigned integer |
 | Control retry interval | 2000 ms |
-| Start lead time | 5 s (provisional server default) |
-| RX grace period | 2 s (provisional server default) |
-| PTP_SYNC dispatch interval | Server-configurable; 0 disables dispatch (e.g. 50 ms when enabled) |
+| Start delay | 2000 ms (server default) |
+| RX grace period | 2 s (server default) |
+| Server network interface | Explicitly selected at startup; must have an IPv4 broadcast address |
 
-Control messages use unicast, except `REINIT`, which may be broadcast. PTP uses an independent transport. One server run and one STA initialization correspond to one experiment. A new experiment requires `REINIT` or fresh initialization. The wire version remains 2; v2.0 message formats are preserved. No feature negotiation is defined. Resynchronization requires v2.1 support on both endpoints. Version 1 is not supported.
+`REINIT` and `START_TEST` use the selected interface's IPv4 broadcast address; registration, acknowledgements, test data and final reports use unicast. The server sends from the selected interface's IPv4 address and UDP port 8080. The STA accepts control traffic only from its configured server IPv4 and source port. A new experiment requires `REINIT` or fresh initialization. No separate clock-synchronization protocol is used. STA TSF is obtained through IEEE 802.11 beacon synchronization; no time-of-day clock or server TSF query is required for scheduling.
 
 ## 2. Common header and message types
 
-All offsets are relative to the beginning of the UDP payload. No implicit alignment or padding is inserted between fields.
+All offsets are relative to the beginning of the UDP payload. No implicit alignment or padding is inserted.
 
 | Offset (B) | Field | Type | Size (B) | Value |
 |---:|---|---|---:|---|
-| 0 | `version` | u8 | 1 | 2 |
+| 0 | `version` | u8 | 1 | 3 |
 | 1 | `msg_type` | u8 | 1 | Message ID |
 
-Common header size: 2 B.
+Common header size: 2 B. Total message sizes refer to the UDP application payload (including this header, excluding UDP/IP/MAC headers). Encode each field explicitly in big-endian byte order. Do not copy a native C structure into the wire buffer, use its `sizeof` as a wire length, or rely on its compiler-specific alignment.
 
 | ID | Message | Direction | Total size (B) | ACK required |
 |---|---|---|---:|---|
-| 0x01 | `REG_REQ` | STA → Server | 2 | Yes |
+| 0x01 | `REG_REQ` | STA → Server | 2 | Yes, reliable |
 | 0x02 | `ACK` | Bidirectional | 3 | No |
-| 0x03 | `PTP_SYNC` | Server → STA | 2 | No |
-| 0x04 | `PTP_SYNC_DONE` | STA → Server | 2 | Yes |
-| 0x06 | `START_TEST` | Server → STA | 16 | Yes |
+| 0x06 | `START_TEST` | Server → STA (broadcast) | 12 | Yes, acceptance confirmation only |
 | 0x08 | `TEST_DATA` | STA → Server | 17 + L | No |
-| 0x09 | `TEST_DONE` | STA → Server | 18 | Yes |
-| 0x0C | `REINIT` | Server → STA | 2 | No |
+| 0x09 | `TEST_DONE` | STA → Server | 18 | Yes, reliable |
+| 0x0C | `REINIT` | Server → STA (broadcast) | 2 | No |
 
-L is the number of padding bytes in `TEST_DATA`. All unlisted IDs, including 0x0A, are reserved.
+L is the number of padding bytes in `TEST_DATA`. All unlisted IDs, including former IDs 0x03 and 0x04, are reserved. Do not reuse or renumber existing message IDs.
 
-![Protocol v2.1 message layouts](protocol_message_layouts.png)
+![Protocol v3 message layouts](protocol_message_layouts.png)
 
 ## 3. Message formats
 
-### REG_REQ (0x01), PTP_SYNC (0x03), PTP_SYNC_DONE (0x04), REINIT (0x0C)
+### REG_REQ (0x01) and REINIT (0x0C)
 
-Common header only (2 B). No additional fields.
+Common header only (2 B).
 
-`REG_REQ` registers a STA. `PTP_SYNC` requests one PTP resynchronization attempt from a running STA. `PTP_SYNC_DONE` reports that its initial synchronized clock is available. `REINIT` restarts the STA lifecycle.
-
-`PTP_SYNC` is unicast, carries no PTP timestamps, and requires neither ACK nor retransmission. Processing is defined in §8.1.
+`REG_REQ` registers a STA whose Wi-Fi connection and TSF are available. `REINIT` restarts the STA lifecycle. No separate readiness exchange is needed. A STA must not submit registration before it has obtained nonzero TSF from the associated AP.
 
 ### ACK (0x02)
 
@@ -66,18 +62,32 @@ Common header only (2 B). No additional fields.
 |---:|---|---|---:|
 | 2 | `acked_type` | u8 | 1 |
 
-Total size: 3 B. The permitted values of `acked_type` are 0x01, 0x04, 0x06 and 0x09. ACK confirms acceptance of the indicated control message.
+Total size: 3 B. Valid values of `acked_type`: 0x01, 0x06 and 0x09. ACK confirms acceptance of the indicated control message; it does not guarantee completion of the test.
 
 ### START_TEST (0x06)
 
+Shared C message identifier: `PROTOCOL_START_TEST`. The shared `protocol_start_test_t` represents the four fields below with the stated unsigned widths. The in-memory representation is independent of the encoded layout.
+
 | Offset (B) | Field | Type | Size (B) | Definition |
 |---:|---|---|---:|---|
-| 2 | `start_time_ns` | i64 | 8 | Absolute start time in the server `CLOCK_REALTIME` domain; Unix epoch ns |
-| 10 | `duration_s` | u16 | 2 | Test duration, 1–65535 seconds |
-| 12 | `packet_rate_hz` | u16 | 2 | Generated packets per second per STA, 1–65535 |
-| 14 | `packet_size_bytes` | u16 | 2 | Maximum complete TEST_DATA UDP payload, 17–65507 B |
+| 2 | `start_delay_ms` | u32 | 4 | Relative delay from STA reception of this command, 1–4294967295 ms; default 2000 ms |
+| 6 | `duration_s` | u16 | 2 | Test duration, 1–65535 seconds |
+| 8 | `packet_rate_hz` | u16 | 2 | Generated packets per second per STA, 1–65535 |
+| 10 | `packet_size_bytes` | u16 | 2 | Complete TEST_DATA UDP payload, 17–65507 B |
 
-Total size: 16 B. The platform may impose smaller packet-size or rate limits. Fixed-size tests use the configured payload size for every packet. The server assigns the same absolute start time to all participating STAs.
+Total encoded UDP application payload size: exactly 12 bytes (2-byte common header + 10-byte message body). `start_delay_ms` is a relative delay in milliseconds, not a TSF value, a Unix timestamp, or an absolute start deadline in nanoseconds. No implicit default is substituted when decoding; zero is invalid. The server explicitly encodes its default of 2000 ms when no alternative is configured. Platform resource and timer limits may be stricter. Fixed-size tests use the configured payload size for every packet.
+
+Canonical example: delay 2000 ms, duration 60 s, rate 100 packets/s, packet size 128 B:
+
+```text
+03 06 00 00 07 D0 00 3C 00 64 00 80
+```
+
+All endpoints must encode and decode this same byte sequence. The ACK for this command is `03 02 06`.
+
+The server broadcasts one common command after the expected number of STAs has been registered and after attempting the ACK of the last accepted REG_REQ. The command is addressed to the selected interface's IPv4 broadcast address and STA UDP port 5050. Each ready STA derives its own monotonic deadlines from the first accepted reception of that command. The STA acknowledges acceptance after generator preparation and timer arming. Its generation does not wait for acknowledgement delivery or for another server command.
+
+`START_TEST` is not automatically retransmitted. A late retry to a STA that missed the broadcast would create a different start time and invalidate the intended common test window. Missing ACKs are reported as unconfirmed acceptance, not proof that a STA did not start.
 
 ### TEST_DATA (0x08)
 
@@ -87,17 +97,17 @@ Total size: 16 B. The platform may impose smaller packet-size or rate limits. Fi
 | 1 | `msg_type` | u8 | 1 |
 | 2 | `length` | u16 | 2 |
 | 4 | `seq_id` | u32 | 4 |
-| 8 | `tx_timestamp_ns` | i64 | 8 |
+| 8 | `tx_tsf_us` | u64 | 8 |
 | 16 | `sta_tag` | u8 | 1 |
 | 17 | `padding` | byte array | L |
 
-Fixed header size: 17 B. Total size: `17 + length`.
+Fixed header: 17 B. Total size: `17 + length`.
 
-- `length` counts padding bytes only; valid range: 0–65490. For fixed-size tests, `length = packet_size_bytes - 17`.
-- `seq_id` begins at zero for each STA/test and increments for every generated packet, including failed local submissions. No wraparound within a test.
-- `tx_timestamp_ns` is the PTP-synchronized Unix epoch timestamp, sampled immediately before local UDP submission, in the same time domain as `start_time_ns`.
-- `sta_tag` is experiment metadata: 0x00 identifies untagged traffic; 0x01–0xFF identify tagged traffic. The packet generator uses the configured tag for every packet from a STA in the experiment. Tag assignment and uniqueness are the responsibility of the experiment configuration, not the protocol. Tags do not replace IPv4-based station identification; the protocol does not interpret tags, enforce uniqueness or reject any u8 tag value.
-- Padding bytes must all be zero. The actual datagram size must equal `17 + length` and must not exceed the configured packet size or the UDP/IPv4 payload limit.
+- `length` counts padding bytes only, 0–65490. For fixed-size tests, `length = packet_size_bytes - 17`.
+- `seq_id` begins at zero per STA/test and increments for every generated packet, including failed local submissions. No wraparound within a test.
+- `tx_tsf_us` is the current TSF value of the STA's associated Wi-Fi AP, sampled immediately before local UDP submission. The value is unsigned, in microseconds, not Unix time. Zero is not a valid submission timestamp. No software clock correction is applied. If TSF is unavailable at submission, skip submission and count that generated packet as not submitted.
+- `sta_tag` is experiment metadata; 0 identifies untagged traffic, 1–255 identify tagged traffic. Tag uniqueness is the responsibility of experiment configuration, not the protocol. Registry identity remains source IPv4.
+- Padding bytes must all be zero. Datagram length must equal `17 + length` and respect the configured size and UDP/IPv4 limit.
 
 No application-level ACK or retransmission.
 
@@ -116,25 +126,21 @@ Total size: 18 B. Require `submitted <= generated`. Successful submission does n
 |---|---|
 | IDLE | IDLE |
 | REGISTERING | WAIT_REG_ACK |
-| SYNCHRONIZING | WAIT_PTP_READY, WAIT_PTP_ACK |
 | READY | READY |
 | ARMED | ARMED |
 | RUNNING | RUNNING |
 | FINISHED | WAIT_GENERATOR_DONE, WAIT_TEST_DONE_ACK |
 
-Protocol states are local and are not transmitted. The following diagram uses the internal state names.
+State names are local and are not transmitted.
 
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE
-    IDLE --> WAIT_REG_ACK: Network ready / REG_REQ
-    WAIT_REG_ACK --> WAIT_PTP_READY: ACK(REG_REQ) / start PTP
-    WAIT_PTP_READY --> WAIT_PTP_ACK: PTP ready / PTP_SYNC_DONE
-    WAIT_PTP_ACK --> READY: ACK(PTP_SYNC_DONE)
+    IDLE --> WAIT_REG_ACK: Network and TSF ready / REG_REQ
+    WAIT_REG_ACK --> READY: ACK(REG_REQ)
     READY --> ARMED: START_TEST accepted / ACK
     ARMED --> RUNNING: Start reached within test window
     ARMED --> WAIT_GENERATOR_DONE: Test window already elapsed
-    RUNNING --> RUNNING: PTP_SYNC / request resync
     RUNNING --> WAIT_GENERATOR_DONE: End reached / finalize generator
     WAIT_GENERATOR_DONE --> WAIT_TEST_DONE_ACK: Final counters / TEST_DONE
     WAIT_TEST_DONE_ACK --> READY: ACK(TEST_DONE)
@@ -143,171 +149,124 @@ stateDiagram-v2
     end note
 ```
 
-A first `START_TEST` is accepted only in `READY` before any test has been accepted in the current lifecycle. The configuration must be valid, the synchronized clock available, deadline arithmetic representable, and the start time in the future. Acceptance occurs after generator preparation, both timer arms and a final check that the start deadline has not passed. The configuration is committed before ACK submission.
+A first `START_TEST` is accepted only in `READY`, before any test has been accepted in this lifecycle. Validate configuration, network/TSF readiness, representable deadline arithmetic and resource availability. Record the local monotonic reception time once, when the adapter receives the complete UDP datagram, not when deferred handling or generator preparation later finishes. Accept after generator preparation, both timer arms and a final check that the start deadline has not passed. Commit before sending ACK.
 
-An identical accepted configuration is acknowledged again in any subsequent state without restarting the test. A different configuration is ignored until reinitialization. Returning to `READY` after `ACK(TEST_DONE)` does not permit a second test in the same lifecycle.
+An identical accepted configuration (all four START_TEST fields equal, not a native-structure byte comparison) is acknowledged again in any subsequent active state without moving deadlines, restarting generation, or repeating preparation. A conflicting configuration is ignored until reinitialization. Returning to READY after `ACK(TEST_DONE)` does not permit a second test in the same lifecycle.
 
-`PTP_SYNC` is processed only in `RUNNING` within the test window. It does not change the protocol state, restart the generator or initiate another reliable control exchange.
-
-## 5. Server state machine (required behavior)
+## 5. Server state machine
 
 | State | Behavior / transition |
 |---|---|
-| WAITING_FOR_ALL_STA | Register expected STAs; advance when all are registered |
-| WAITING_FOR_SYNC | Wait for all registered STAs to report PTP readiness |
-| CONFIGURING | Send START_TEST; wait for configuration ACK from each STA |
-| ARMED | All configuration ACKs received; wait for scheduled start |
-| RUNNING | Collect data and final reports until RX cutoff; optionally dispatch PTP_SYNC during the test window |
-| FINISHED | Stop reception, drain logging queue and save results |
+| WAITING_FOR_ALL_STA | Register and acknowledge expected STAs; broadcast START_TEST once all are registered |
+| ARMED | Track START_TEST ACKs and wait for nominal start |
+| RUNNING | Drain UDP data and accept final reports until RX cutoff |
+| FINISHED | Stop reception and report experiment summary |
 
 ```mermaid
 stateDiagram-v2
     [*] --> WAITING_FOR_ALL_STA: Broadcast REINIT
-    WAITING_FOR_ALL_STA --> WAITING_FOR_SYNC: All registered
-    WAITING_FOR_SYNC --> CONFIGURING: All synchronized
-    CONFIGURING --> ARMED: All START_TEST ACKs received
-    ARMED --> RUNNING: Scheduled start reached
-    RUNNING --> RUNNING: PTP_SYNC dispatch (optional)
+    WAITING_FOR_ALL_STA --> ARMED: All registered / broadcast START_TEST once
+    ARMED --> RUNNING: Nominal start reached
     RUNNING --> FINISHED: RX cutoff reached
     FINISHED --> [*]
 ```
 
-Track registration, synchronization, configuration acceptance and completion per STA, independently of global state. Accept `PTP_SYNC_DONE` from a registered STA while other STAs are registering. Acknowledge previously accepted reliable messages again without repeating their effects while the server is active.
+Track registration, confirmed configuration acceptance and completion per STA, independently from global state. Accept matching START_TEST ACKs and valid TEST_DONE messages after broadcasting the command, even if they arrive outside the nominal scheduling phase but before RX cutoff. Missing configuration ACKs do not block the nominal timer or trigger retransmission. A server-local failure to submit the broadcast aborts the experiment; report the failure and restart manually. Do not send further START_TEST commands in the same lifecycle.
+
+The server acknowledges previously accepted reliable control messages again without repeating their effects. If a STA has not received its registration ACK when the one-shot START_TEST arrives, it ignores that command; a later registration ACK does not authorize recovering the missed start. Report the incomplete run and restart if required. A valid final report or data from a registered STA may arrive even if its START_TEST ACK was lost; handle it normally and keep acceptance confirmation distinct from observed activity. Unregistered senders are ignored. Use an isolated test network with only the intended participants enabled.
 
 ## 6. Normal message sequence
 
 ```mermaid
 sequenceDiagram
-    participant S as Server
-    participant C as STA
-    S->>C: REINIT (broadcast)
-    C->>S: REG_REQ
-    S->>C: ACK(REG_REQ)
-    Note over C: Independent PTP synchronization
-    C->>S: PTP_SYNC_DONE
-    S->>C: ACK(PTP_SYNC_DONE)
-    Note over S: All STAs synchronized
-    S->>C: START_TEST
-    C->>S: ACK(START_TEST)
-    Note over C,S: Scheduled start
+    participant S as Linux measurement server
+    participant A as ESP32-C6 STA(s)
+    participant M as AP monitor / PCAPNG
+    Note over M: Capture active before registration
+    S->>A: REINIT (broadcast)
+    Note over A: Wait for Wi-Fi and valid TSF
+    A->>S: REG_REQ (unicast)
+    S->>A: ACK(REG_REQ)
+    Note over S: All expected STAs registered
+    S->>A: START_TEST (broadcast once, delay 2000 ms)
+    A->>S: ACK(START_TEST)
+    Note over A: Wait until local monotonic start deadline
     loop Test window
-        C->>S: TEST_DATA
-        opt PTP_SYNC dispatch enabled and STA selected
-            S->>C: PTP_SYNC
-            Note over C: Independent PTP resync attempt, no ACK
-        end
+        A->>S: TEST_DATA (tx_tsf_us)
+        Note over M: Record same uplink frame and Radiotap TSFT
     end
-    C->>S: TEST_DONE
-    S->>C: ACK(TEST_DONE)
-    Note over C: READY - test already accepted
-    Note over S: RX cutoff / save results
+    A->>S: TEST_DONE
+    S->>A: ACK(TEST_DONE)
+    Note over S: RX cutoff / summary
+    Note over M: Stop capture after grace period
 ```
 
-## 7. Reliable control exchange
+## 7. Control exchange and duplicate handling
 
-Stop-and-Wait applies only to `REG_REQ`, `PTP_SYNC_DONE`, `START_TEST` and `TEST_DONE`. The sender retains at most one outstanding reliable message per peer per sending direction, with unchanged encoded bytes.
+Stop-and-Wait applies only to `REG_REQ` and `TEST_DONE`. The sender retains at most one outstanding reliable message per peer per sending direction, with unchanged encoded bytes.
 
-- Submit the initial message immediately; retry after 2000 ms until its matching ACK, reset or endpoint shutdown. There is no retry limit while the exchange is active.
+- Submit initially; retry after 2000 ms until matching ACK, reset or shutdown. No retry limit while exchange remains active.
 - Match ACK by source endpoint, `acked_type` and outstanding exchange. Unexpected ACKs are ignored. ACK itself is not acknowledged.
-- A local UDP submission failure does not invalidate a pending message or an accepted command. A duplicate accepted message receives another ACK without repeating the original action.
-- STA uses monotonic retry deadlines. Early timer notifications rearm the original deadline. At or after the deadline, make one retry attempt and schedule the next deadline 2000 ms from the current monotonic time. No catch-up burst.
-- Invalid or unexpected new messages are ignored without ACK. `PTP_SYNC`, `TEST_DATA` and `REINIT` are not reliable messages.
+- A local UDP submission failure does not invalidate a pending reliable message or accepted command. An accepted duplicate receives another ACK without repeating the action.
+- Retry deadlines are monotonic. Early notifications rearm the original deadline. At or after expiry, make one retry attempt and schedule the next deadline 2000 ms from the current time. No catch-up burst.
+- Invalid or unexpected new messages are ignored without ACK.
+- `START_TEST` provides an ACK for acceptance but uses one broadcast, not Stop-and-Wait. Identical duplicate commands are idempotent on a STA. `REINIT` and `TEST_DATA` are neither acknowledged nor retried.
 
 ## 8. Timing and final reporting
 
 | Operation | Clock |
 |---|---|
-| Scheduled start | PTP-synchronized clock, converted to local monotonic deadline |
-| Start/end timers and retry | Monotonic |
-| TX timestamp | PTP-synchronized Unix epoch ns |
-| RX timestamp | Server `SO_TIMESTAMPNS` kernel timestamp |
-| PTP_SYNC dispatch | Server monotonic clock |
-| RX grace period | Monotonic |
+| STA start/end deadlines | Local monotonic clock |
+| STA control retry | Local monotonic clock |
+| TX timestamp | STA TSF, microseconds |
+| RX timestamp | AP Radiotap TSFT, microseconds |
+| Server nominal start and RX cutoff | Server monotonic clock |
 
-STA computes its local deadlines using closely sampled synchronized and monotonic clock readings:
+The STA derives local deadlines from the instant at which the adapter receives the first accepted START_TEST datagram (sample as early as possible, before deferred preparation):
 
 ```text
-start_deadline = monotonic_now + (start_time_ns - synchronized_now)
-end_deadline   = start_deadline + duration_s * 1000000000
+start_deadline_ns = rx_monotonic_ns + start_delay_ms * 1000000
+end_deadline_ns   = start_deadline_ns + duration_s * 1000000000
 ```
 
-All deadline arithmetic must be representable. The test window is half-open: `[start_deadline, end_deadline)`. Early timer notifications are rearmed at their original deadlines. A late start within the window uses the remaining time. If either test timer is handled in `ARMED` at or after the end deadline, skip generation and finalize with zero counters. The generator independently enforces the original end deadline. Optional in-test PTP synchronization is triggered by `PTP_SYNC`; clock updates do not modify the committed monotonic deadlines.
+The server samples its monotonic clock immediately before the successful broadcast submission, using that time as the nominal reference:
 
-The STA requests finalization at test end and sends `TEST_DONE` only after the generator is quiescent and final counters are available. The finalization interface must also work if the generator has already stopped or never started.
+```text
+nominal_start_ns = broadcast_monotonic_ns + start_delay_ms * 1000000
+nominal_end_ns   = nominal_start_ns + duration_s * 1000000000
+rx_cutoff_ns     = nominal_end_ns + rx_grace_period_ns
+```
 
-Server cutoff corresponds to `start_time_ns + duration_s * 1000000000 + rx_grace_period_ns`, scheduled using the server's monotonic clock. The server acknowledges accepted `TEST_DONE` messages without waiting for the cutoff and continues collecting test data during the grace period. Receipt of every final report is not a prerequisite for saving results. Missing reports are recorded as missing, not as zero counters.
+The server schedule is an approximation: broadcast queueing, per-STA receive processing and local clock drift create start skew. Relative broadcast scheduling does not guarantee an identical physical start instant. It avoids dependence on a shared absolute software clock. Ensure the grace period exceeds expected control delivery/skew and data tail delays.
 
-Accept data from participating, configured STAs within the scheduled receive window, even if a configuration ACK was lost. If configuration does not complete normally, there is no automatic coordination or recovery policy; the experiment may need to be restarted manually.
+All arithmetic must be checked for representability; widen operands before multiplication. The STA test window is half-open `[start_deadline_ns, end_deadline_ns)`. Early timer notifications rearm the original deadline. Late starts within the window use remaining time. If either test timer is handled in ARMED at or after end, skip generation and finalize with zero counters. The generator independently enforces the end deadline. TSF reads or updates do not alter the committed monotonic deadlines.
 
-### 8.1. In-test PTP synchronization
+At test end STA requests finalization and sends TEST_DONE only after the generator is quiescent and final counters are available. Finalization must work if generation never started or has already stopped. The server acknowledges accepted reports immediately and continues draining UDP until RX cutoff. Missing reports are recorded as missing; receipt of all final reports is not required for completion.
 
-- When enabled, the server sends `PTP_SYNC` to configured, non-finished STAs in round-robin order, one unicast datagram per dispatch interval. The interval is a server-local parameter; for N active STAs, the nominal per-STA period is N times the dispatch interval.
-- Dispatch begins within the scheduled test window and stops at its end, before the RX grace period. Advance to the next STA regardless of UDP submission success. Do not retry or send catch-up bursts.
-- An eligible STA in `RUNNING` requests one nonblocking PTP resynchronization attempt using the latest valid, sufficiently recent `Sync` / `Follow_Up` timestamp pair and initiates `Delay_Req` on the separate PTP transport. If no suitable pair is available or an exchange is already pending, ignore the trigger.
-- No application-level response is generated, including no `ACK` or `PTP_SYNC_DONE`. A lost trigger or unsuccessful refresh does not block the experiment; the STA retains its last valid clock model and awaits the next trigger. Test packet generation continues independently.
-- Resynchronization may update the clock model used for subsequent TX timestamps. Updates must be safe for concurrent readers; the original test deadlines and packet counters remain unchanged. The PTP timestamp-pair freshness limit, clock estimator, filtering, and TSF-based drift compensation are implementation parameters, not wire fields.
-- Round-robin controls trigger dispatch, not completion of PTP exchanges. PTP master Sync cadence is configured independently. No completion or synchronization-accuracy guarantee is defined.
+Drain valid TEST_DATA from registered participating STAs after broadcast and before cutoff, including data arriving before the nominal start or when a START_TEST ACK was lost, to avoid rejecting packets due to the nominal clock approximation. No per-packet latency measurement is performed by the server.
 
 ## 9. Reinitialization and local failures
 
-On startup the server broadcasts `REINIT` from port 8080 to port 5050. No ACK or automatic retransmission is required.
+On startup the server sends REINIT once to the broadcast address of the configured interface, from port 8080 to port 5050. No ACK or automatic retransmission is required.
 
-A STA receiving valid `REINIT` during normal dispatch performs a serialized local reset: stop generator/PTP, cancel timers, discard pending exchanges and old queued events, and clear the accepted configuration and counters. Resume from `IDLE` only after old services are quiescent. Retain the configured server endpoint and callback bindings; Wi-Fi resources may be reused. No final report is required for an abandoned test.
+A STA receiving valid REINIT serializes local reset: stop the generator, cancel timers, discard pending exchanges and old queued events, clear accepted configuration and counters. Resume from IDLE only after old services are quiescent. Retain the configured server endpoint and callback bindings; Wi-Fi may be reused. Ensure TSF is valid before registering again. No final report is required for an abandoned test.
 
-The firmware suspends dispatch during reset and manages buffered datagrams and service cleanup. No asynchronous reset state, reset token, epoch or reset handshake is defined.
-
-Unsupported configurations are ignored. Critical local service failures, partial preparation failures and invalid final counters abort the local lifecycle (`CLIENT_FATAL` in the portable client). The firmware stops dispatch, cleans up and permits manual restart. No wire error message, automatic rollback or recovery is specified. A failed ACK submission alone is not a critical failure.
+Suspend dispatch during reset. Unsupported configurations are ignored. Critical local service failures, partial preparation failures and invalid final counters abort the local lifecycle (CLIENT_FATAL where applicable). Stop dispatch, clean up and permit manual restart. No wire error message, automatic rollback or recovery is specified. A failed ACK submission alone is not critical.
 
 ## 10. Validation
 
-The wire decoder rejects unsupported versions, reserved message IDs, incorrect datagram lengths, invalid field values and nonzero TEST_DATA padding. The adapter discards socket-truncated datagrams before decoding. The STA accepts decoded control messages only from the configured server IPv4 address and source port 8080, including broadcast REINIT. The server expects STA source port 5050 and identifies STAs by source IPv4 address. All `sta_tag` values are valid; version 1 datagrams are rejected.
+The codec rejects unsupported versions, reserved message IDs, incorrect datagram lengths, invalid fields (including zero start delay, zero TX TSF and invalid final counters), and nonzero TEST_DATA padding. The adapter discards socket-truncated datagrams before decoding. The STA checks configured server IPv4 and source port 8080 for all control messages, including broadcasts. The server expects source port 5050 and identifies STAs by source IPv4. All u8 tag values are valid. Version 1 and 2 datagrams are rejected.
 
-Wire decoding does not verify message direction, source, FSM state, clock validity or platform resource limits; these are checked at the relevant endpoint.
+Direction, sender, FSM state, clock validity, platform resource limits, known test size and deadline arithmetic are endpoint checks, not just wire decoding.
+
+Both agents must run the shared codec conformance cases in [protocol_test_vectors.md](protocol_test_vectors.md), including the exact START_TEST byte vector, invalid lengths and zero/out-of-range fields. Test endpoint scheduling and duplicate behavior using a deterministic monotonic test clock. Code-level and hardware validation remain required; specification examples alone are not integration test results.
 
 ## 11. Measurement records
 
-| Field | Source |
-|---|---|
-| STA identity (`src_ipv4`) | Registered station source IPv4 address, in host byte order |
-| STA tag (`sta_tag`) | `TEST_DATA.sta_tag` |
-| Sequence ID | `TEST_DATA.seq_id` |
-| TX timestamp | `TEST_DATA.tx_timestamp_ns` |
-| RX timestamp | Kernel ancillary data (`SO_TIMESTAMPNS`) |
-| Packet size | Actual UDP payload length |
-| Generated | `TEST_DONE.generated` |
-| Submitted | `TEST_DONE.submitted` |
+PCAPNG recorded on the AP monitor interface is the primary per-packet measurement source. Use `TEST_DATA.tx_tsf_us` and Radiotap TSFT (`radiotap.mactime`) to calculate signed TSF-based latency offline. See [Measurement and capture](measurement.md) for timestamp boundaries, packet matching and capture sanity checks.
 
-For each accepted `TEST_DATA`, the Protocol Server passes the following record to the Controller through the existing `submit_measurement()` callback:
-
-```c
-typedef struct {
-    uint32_t src_ipv4;
-    uint8_t sta_tag;
-    uint32_t seq_id;
-    int64_t tx_timestamp_ns;
-    int64_t rx_timestamp_ns;
-    uint16_t packet_size_bytes;
-} server_measurement_t;
-```
-
-The station registry and measurement records do not contain a separate internal STA ID. Registry lookup and association of final reports with measurements use IPv4 addresses (`server_sta_t.endpoint.ipv4`). The Controller owns the allocated registry storage; the Protocol Server manages its contents. Callback signatures and registry lifetime requirements are unchanged. The Controller must copy each measurement before the callback returns if it is retained or queued. Raw padding is not forwarded. Final counters are delivered separately through the existing `experiment_finished()` callback; missing reports remain distinguishable from zero counters. The Logger may assign display names or group records by tag, but packet counts and station identity remain keyed by IPv4.
-
-Compute signed one-way software-timestamp latency:
-
-```text
-latency_ns = rx_timestamp_ns - tx_timestamp_ns
-```
-
-The timestamp interval includes local network-stack and driver processing; it is not pure radio airtime. Count unique received sequence IDs per STA. For a complete valid report, with `received` denoting unique packets received during the window:
-
-```text
-local_submission_failures = generated - submitted
-post_submission_losses   = submitted - received
-total_missing_packets    = generated - received
-```
-
-Only compute these loss counts when `received <= submitted <= generated` and the measurements belong to the same experiment. Mark inconsistent or incomplete records rather than assuming zero losses. Post-submission losses may occur anywhere after local UDP acceptance, not only in the radio channel.
+The server retains only lifecycle status, acceptance confirmations, final generated/submitted counters, diagnostic logs and any required aggregate delivery counters. No per-packet logger, measurement queue, kernel RX ancillary timestamp or CSV output is required. If counting reception losses, distinguish unique server UDP delivery from monitor-observed MAC reception. Missing final reports must remain distinguishable from zero counts.
 
 ## 12. Limitations
 
-No remote early termination with final reporting, guaranteed REINIT or PTP_SYNC delivery, configuration deadline, atomic start guarantee, session/control sequence IDs, heartbeat, state reports, synchronization-loss handling, automatic reconnection or automatic recovery. Stale wire datagrams from previous runs are not distinguishable in all cases. Failed experiments are restarted manually. Clock stability and sufficient scheduling accuracy are assumed. PTP accuracy, queue handling, actual generator implementation and firmware resource management are outside the wire protocol.
+The initial REINIT and START_TEST broadcasts are not guaranteed to reach every STA. A missing START_TEST ACK does not distinguish a lost broadcast from a lost ACK; incomplete runs may need manual restart. There is no atomic start barrier, reliable start retry, remote early termination, session/control sequence ID, heartbeat, automatic reconnection or automatic recovery. Stale wire datagrams from previous experiments are not distinguishable in all cases. Relative broadcast scheduling provides approximate, not guaranteed simultaneous, starts. Clock-domain and capture validity are prerequisites to TSF latency calculation.

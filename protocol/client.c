@@ -1,6 +1,6 @@
 #include "client.h"
 
-#define NS_PER_US UINT64_C(1000)
+#define NS_PER_MS UINT64_C(1000000)
 #define NS_PER_SECOND UINT64_C(1000000000)
 #define RETRY_INTERVAL_NS (2 * NS_PER_SECOND)
 
@@ -23,9 +23,9 @@ client_status_t client_init(client_t *client, const client_ops_t *ops,
                             uint32_t server_ipv4)
 {
     if (!client || !ops || !ops->network_init || !ops->send_control ||
-        !ops->monotonic_now_ns || !ops->clock_sample ||
-        !ops->timer_arm || !ops->timer_cancel || !ops->generator_configure ||
-        !ops->generator_start || !ops->generator_stop || !ops->reset_services) {
+        !ops->monotonic_now_ns || !ops->timer_arm || !ops->timer_cancel ||
+        !ops->generator_configure || !ops->generator_start ||
+        !ops->generator_stop || !ops->reset_services) {
         return CLIENT_FATAL;
     }
 
@@ -108,7 +108,7 @@ static client_status_t handle_retry(client_t *client)
 
 static bool same_config(const protocol_start_test_t *a, const protocol_start_test_t *b)
 {
-    return a->start_tsf_us == b->start_tsf_us && a->duration_s == b->duration_s &&
+    return a->start_delay_ms == b->start_delay_ms && a->duration_s == b->duration_s &&
         a->packet_rate_hz == b->packet_rate_hz && a->packet_size_bytes == b->packet_size_bytes;
 }
 
@@ -126,28 +126,27 @@ static client_status_t ack_start(client_t *client)
     return CLIENT_OK;
 }
 
-static client_status_t handle_start_test(client_t *client, const protocol_start_test_t *config)
+static client_status_t handle_start_test(client_t *client,
+                                         const protocol_start_test_t *config,
+                                         uint64_t rx_monotonic_ns)
 {
     client_lifecycle_t *life = &client->lifecycle;
     if (life->test_accepted) {
+        /* Duplicates in any active state are re-acknowledged without re-preparation
+         * or deadline changes; conflicting configs are ignored. */
         return same_config(&life->config, config) ? ack_start(client) : CLIENT_OK;
     }
     if (life->state != CLIENT_READY || !protocol_start_test_valid(config)) {
         return CLIENT_OK;
     }
 
-    protocol_clock_sample_t sample;
-    if (!client->ops.clock_sample(client->ops.context, &sample) ||
-        config->start_tsf_us <= sample.tsf_us) {
-        return CLIENT_OK;
-    }
-    const uint64_t delay_us = config->start_tsf_us - sample.tsf_us;
-    const uint64_t now = client->ops.monotonic_now_ns(client->ops.context);
     uint64_t start;
     uint64_t end;
-    if (sample.monotonic_ns > now || delay_us > UINT64_MAX / NS_PER_US ||
-        !add_ns(sample.monotonic_ns, delay_us * NS_PER_US, &start) ||
-        !add_ns(start, config->duration_s * NS_PER_SECOND, &end) || now >= start) {
+    if (!add_ns(rx_monotonic_ns, (uint64_t)config->start_delay_ms * NS_PER_MS, &start) ||
+        !add_ns(start, (uint64_t)config->duration_s * NS_PER_SECOND, &end)) {
+        return CLIENT_OK;
+    }
+    if (client->ops.monotonic_now_ns(client->ops.context) >= start) {
         return CLIENT_OK;
     }
 
@@ -190,7 +189,8 @@ static client_status_t handle_rx(client_t *client, const client_event_t *event)
     case PROTOCOL_ACK:
         return handle_ack(client, message->body.acked_type);
     case PROTOCOL_START_TEST:
-        return handle_start_test(client, &message->body.start_test);
+        return handle_start_test(client, &message->body.start_test,
+                                 event->data.rx.monotonic_ns);
     case PROTOCOL_REG_REQ:
     case PROTOCOL_TEST_DATA:
     case PROTOCOL_TEST_DONE:

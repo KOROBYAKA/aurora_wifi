@@ -23,7 +23,7 @@ static void check_fields(const protocol_message_t *actual,
         CHECK(actual->body.acked_type == expected->body.acked_type);
         break;
     case PROTOCOL_START_TEST:
-        CHECK(actual->body.start_test.start_tsf_us == expected->body.start_test.start_tsf_us);
+        CHECK(actual->body.start_test.start_delay_ms == expected->body.start_test.start_delay_ms);
         CHECK(actual->body.start_test.duration_s == expected->body.start_test.duration_s);
         CHECK(actual->body.start_test.packet_rate_hz == expected->body.start_test.packet_rate_hz);
         CHECK(actual->body.start_test.packet_size_bytes == expected->body.start_test.packet_size_bytes);
@@ -87,13 +87,22 @@ static void check_golden(const protocol_message_t *message, const uint8_t *wire,
     }
 }
 
+/* Canonical START_TEST from docs/protocol.md: delay 2000 ms, duration 60 s,
+ * rate 100 Hz, packet size 128 B. */
+static const uint8_t canonical_start_wire[] = {
+    0x03, 0x06, 0x00, 0x00, 0x07, 0xD0, 0x00, 0x3C, 0x00, 0x64, 0x00, 0x80
+};
+static const protocol_message_t canonical_start_message = {
+    .type = PROTOCOL_START_TEST,
+    .body.start_test = { 2000, 60, 100, 128 }
+};
+
 static const uint8_t start_wire[] = {
-    0x03, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-    0x01, 0x23, 0x04, 0x56, 0x07, 0x89
+    0x03, 0x06, 0x01, 0x02, 0x03, 0x04, 0x01, 0x23, 0x04, 0x56, 0x07, 0x89
 };
 static const protocol_message_t start_message = {
     .type = PROTOCOL_START_TEST,
-    .body.start_test = { UINT64_C(0x0102030405060708), 0x0123, 0x0456, 0x0789 }
+    .body.start_test = { UINT32_C(0x01020304), 0x0123, 0x0456, 0x0789 }
 };
 
 static const uint8_t data_wire[] = {
@@ -114,6 +123,25 @@ static const protocol_message_t done_message = {
     .type = PROTOCOL_TEST_DONE,
     .body.test_done = { UINT64_C(0xfedcba9876543210), UINT64_C(0x0123456789abcdef) }
 };
+
+static void test_canonical_start(void)
+{
+    /* Golden byte string from the specification. */
+    uint8_t buffer[PROTOCOL_START_TEST_SIZE];
+    protocol_message_t decoded;
+    CHECK(protocol_encode(&canonical_start_message, buffer, sizeof(buffer)) == sizeof(buffer));
+    CHECK(memcmp(buffer, canonical_start_wire, sizeof(buffer)) == 0);
+    CHECK(protocol_decode(canonical_start_wire, sizeof(canonical_start_wire), &decoded));
+    check_fields(&decoded, &canonical_start_message);
+
+    const uint8_t canonical_ack[] = { 0x03, 0x02, 0x06 };
+    uint8_t ack_buffer[PROTOCOL_ACK_SIZE];
+    const protocol_message_t ack = {
+        .type = PROTOCOL_ACK, .body.acked_type = PROTOCOL_START_TEST
+    };
+    CHECK(protocol_encode(&ack, ack_buffer, sizeof(ack_buffer)) == sizeof(ack_buffer));
+    CHECK(memcmp(ack_buffer, canonical_ack, sizeof(ack_buffer)) == 0);
+}
 
 static void test_golden(void)
 {
@@ -139,6 +167,7 @@ static void test_golden(void)
     }
 
     check_golden(&start_message, start_wire, sizeof(start_wire));
+    check_golden(&canonical_start_message, canonical_start_wire, sizeof(canonical_start_wire));
     check_golden(&data_message, data_wire, sizeof(data_wire));
     check_golden(&done_message, done_wire, sizeof(done_wire));
 
@@ -175,33 +204,73 @@ static void test_rejected_ids(void)
     }
 }
 
-static void test_invalid_fields(void)
+static void test_invalid_start_fields(void)
 {
     protocol_message_t decoded;
-    uint8_t buffer[sizeof(data_wire)];
+    uint8_t buffer[PROTOCOL_START_TEST_SIZE];
     const struct {
         size_t offset;
-        uint16_t value;
-    } invalid_start[] = { { 10, 0 }, { 12, 0 }, { 14, 16 }, { 14, 65508 } };
-    for (size_t i = 0; i < sizeof(invalid_start) / sizeof(invalid_start[0]); ++i) {
-        size_t offset = invalid_start[i].offset;
-        uint16_t value = invalid_start[i].value;
-        protocol_message_t message = start_message;
-        if (offset == 10) {
-            message.body.start_test.duration_s = value;
-        } else if (offset == 12) {
-            message.body.start_test.packet_rate_hz = value;
-        } else {
-            message.body.start_test.packet_size_bytes = value;
+        size_t width;
+        uint32_t value;
+    } invalid[] = {
+        { 2, 4, 0 },           /* start_delay_ms == 0 */
+        { 6, 2, 0 },           /* duration_s == 0 */
+        { 8, 2, 0 },           /* packet_rate_hz == 0 */
+        { 10, 2, 16 },         /* packet_size below fixed header */
+        { 10, 2, 65508 },      /* packet_size above max UDP payload */
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        protocol_message_t message = canonical_start_message;
+        switch (invalid[i].offset) {
+        case 2:  message.body.start_test.start_delay_ms   = invalid[i].value; break;
+        case 6:  message.body.start_test.duration_s       = (uint16_t)invalid[i].value; break;
+        case 8:  message.body.start_test.packet_rate_hz   = (uint16_t)invalid[i].value; break;
+        case 10: message.body.start_test.packet_size_bytes= (uint16_t)invalid[i].value; break;
         }
         CHECK(!protocol_start_test_valid(&message.body.start_test));
         CHECK(protocol_encode(&message, buffer, sizeof(buffer)) == 0);
-        memcpy(buffer, start_wire, sizeof(start_wire));
-        buffer[offset] = (uint8_t)(value >> 8);
-        buffer[offset + 1] = (uint8_t)value;
-        CHECK(!protocol_decode(buffer, sizeof(start_wire), &decoded));
+        memcpy(buffer, canonical_start_wire, sizeof(buffer));
+        for (size_t b = 0; b < invalid[i].width; ++b) {
+            buffer[invalid[i].offset + b] =
+                (uint8_t)(invalid[i].value >> (8 * (invalid[i].width - 1 - b)));
+        }
+        CHECK(!protocol_decode(buffer, sizeof(buffer), &decoded));
     }
+}
 
+static void test_invalid_data_fields(void)
+{
+    uint8_t buffer[sizeof(data_wire)];
+    /* Nonzero padding byte. */
+    memcpy(buffer, data_wire, sizeof(data_wire));
+    buffer[17] = 1;
+    check_decode_rejected(buffer, sizeof(data_wire));
+    buffer[17] = 0;
+    buffer[sizeof(data_wire) - 1] = 1;
+    check_decode_rejected(buffer, sizeof(data_wire));
+
+    /* Length mismatch. */
+    memcpy(buffer, data_wire, sizeof(data_wire));
+    buffer[3] = 2;
+    check_decode_rejected(buffer, sizeof(data_wire));
+    buffer[3] = 4;
+    check_decode_rejected(buffer, sizeof(data_wire));
+
+    /* Zero tx_tsf_us is invalid. */
+    memcpy(buffer, data_wire, sizeof(data_wire));
+    memset(buffer + 8, 0, 8);
+    check_decode_rejected(buffer, sizeof(data_wire));
+
+    protocol_message_t message = data_message;
+    message.body.test_data.tx_tsf_us = 0;
+    uint8_t encode_buffer[sizeof(data_wire)];
+    CHECK(protocol_encode(&message, encode_buffer, sizeof(encode_buffer)) == 0);
+}
+
+static void test_invalid_done_fields(void)
+{
+    uint8_t buffer[sizeof(done_wire)];
+    protocol_message_t decoded;
     protocol_message_t message = done_message;
     message.body.test_done.generated = done_message.body.test_done.submitted;
     message.body.test_done.submitted = done_message.body.test_done.generated;
@@ -210,58 +279,64 @@ static void test_invalid_fields(void)
     memcpy(buffer + 2, done_wire + 10, 8);
     memcpy(buffer + 10, done_wire + 2, 8);
     CHECK(!protocol_decode(buffer, sizeof(done_wire), &decoded));
-
-    memcpy(buffer, data_wire, sizeof(data_wire));
-    buffer[3] = 2;
-    check_decode_rejected(buffer, sizeof(data_wire));
-    buffer[3] = 4;
-    check_decode_rejected(buffer, sizeof(data_wire));
-    buffer[3] = 3;
-    buffer[17] = 1;
-    check_decode_rejected(buffer, sizeof(data_wire));
-    buffer[17] = 0;
-    buffer[sizeof(data_wire) - 1] = 1;
-    check_decode_rejected(buffer, sizeof(data_wire));
 }
 
 static void test_unsigned_boundaries(void)
 {
     const struct {
-        uint64_t value;
-        uint8_t bytes[8];
-    } timestamps[] = {
-        { UINT64_C(0x8000000000000000), { 0x80, 0, 0, 0, 0, 0, 0, 0 } },
-        { UINT64_C(0x7fffffffffffffff), { 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
-        { UINT64_MAX, { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
-        { 0,          { 0, 0, 0, 0, 0, 0, 0, 0 } }
+        uint32_t delay;
+        uint8_t bytes[4];
+    } delays[] = {
+        { 1,          { 0, 0, 0, 1 } },
+        { UINT32_MAX, { 0xff, 0xff, 0xff, 0xff } },
+        { 0x80000000u, { 0x80, 0, 0, 0 } },
     };
     const uint8_t min_fields[] = { 0x00, 0x01, 0x00, 0x01, 0x00, 0x11 };
     const uint8_t max_fields[] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xe3 };
-    for (size_t i = 0; i < sizeof(timestamps) / sizeof(timestamps[0]); ++i) {
-        uint8_t start[16] = { 0x03, 0x06 };
-        uint8_t data[17] = { 0x03, 0x08, 0, 0, 0xff, 0xff, 0xff, 0xff };
+    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
+        uint8_t start[12] = { 0x03, 0x06 };
         protocol_message_t message = {
             .type = PROTOCOL_START_TEST,
-            .body.start_test = { timestamps[i].value, 1, 1, 17 }
+            .body.start_test = { delays[i].delay, 1, 1, 17 }
         };
-        memcpy(start + 2, timestamps[i].bytes, 8);
-        memcpy(start + 10, min_fields, sizeof(min_fields));
+        memcpy(start + 2, delays[i].bytes, 4);
+        memcpy(start + 6, min_fields, sizeof(min_fields));
         CHECK(protocol_start_test_valid(&message.body.start_test));
         check_golden(&message, start, sizeof(start));
 
         message.body.start_test.duration_s = UINT16_MAX;
         message.body.start_test.packet_rate_hz = UINT16_MAX;
         message.body.start_test.packet_size_bytes = 65507;
-        memcpy(start + 10, max_fields, sizeof(max_fields));
+        memcpy(start + 6, max_fields, sizeof(max_fields));
         CHECK(protocol_start_test_valid(&message.body.start_test));
         check_golden(&message, start, sizeof(start));
+    }
 
-        message = (protocol_message_t){
+    /* TX TSF boundaries for TEST_DATA: zero rejected, max accepted. */
+    const struct {
+        uint64_t value;
+        uint8_t bytes[8];
+        bool valid;
+    } timestamps[] = {
+        { UINT64_C(0x8000000000000000), { 0x80, 0, 0, 0, 0, 0, 0, 0 }, true },
+        { UINT64_C(0x7fffffffffffffff), { 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, true },
+        { UINT64_MAX, { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, true },
+        { 0,          { 0, 0, 0, 0, 0, 0, 0, 0 }, false }
+    };
+    for (size_t i = 0; i < sizeof(timestamps) / sizeof(timestamps[0]); ++i) {
+        uint8_t data[17] = { 0x03, 0x08, 0, 0, 0xff, 0xff, 0xff, 0xff };
+        protocol_message_t message = {
             .type = PROTOCOL_TEST_DATA,
             .body.test_data = { 0, UINT32_MAX, timestamps[i].value, 0x00 }
         };
         memcpy(data + 8, timestamps[i].bytes, 8);
-        check_golden(&message, data, sizeof(data));
+        if (timestamps[i].valid) {
+            check_golden(&message, data, sizeof(data));
+        } else {
+            uint8_t buffer[17];
+            CHECK(protocol_encode(&message, buffer, sizeof(buffer)) == 0);
+            check_decode_rejected(data, sizeof(data));
+        }
     }
 }
 
@@ -296,16 +371,19 @@ static void test_max_payload(void)
 int main(void)
 {
     protocol_message_t decoded;
-    uint8_t buffer[sizeof(start_wire)];
+    uint8_t buffer[sizeof(canonical_start_wire)];
     CHECK(!protocol_start_test_valid(NULL));
     CHECK(protocol_encode(NULL, buffer, sizeof(buffer)) == 0);
-    CHECK(protocol_encode(&start_message, NULL, sizeof(buffer)) == 0);
-    CHECK(!protocol_decode(NULL, sizeof(start_wire), &decoded));
-    CHECK(!protocol_decode(start_wire, sizeof(start_wire), NULL));
+    CHECK(protocol_encode(&canonical_start_message, NULL, sizeof(buffer)) == 0);
+    CHECK(!protocol_decode(NULL, sizeof(buffer), &decoded));
+    CHECK(!protocol_decode(buffer, sizeof(buffer), NULL));
 
+    test_canonical_start();
     test_golden();
     test_rejected_ids();
-    test_invalid_fields();
+    test_invalid_start_fields();
+    test_invalid_data_fields();
+    test_invalid_done_fields();
     test_unsigned_boundaries();
     test_max_payload();
     puts("codec tests passed");

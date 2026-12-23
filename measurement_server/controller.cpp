@@ -1,6 +1,8 @@
 #include "controller.hpp"
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -8,6 +10,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
@@ -18,33 +21,33 @@ namespace {
 constexpr std::int64_t ns_per_second = 1000000000;
 constexpr std::uint64_t ns_per_millisecond = 1000000;
 constexpr std::array timer_events{
-    SERVER_EVENT_RETRY_TIMEOUT, SERVER_EVENT_START_TIME_REACHED, SERVER_EVENT_RX_CUTOFF,
-    SERVER_EVENT_PTP_SYNC
+    SERVER_EVENT_START_TIME_REACHED, SERVER_EVENT_RX_CUTOFF
 };
+static_assert(timer_events.size() == 2);
+
+const char* state_name(server_state_t state) noexcept
+{
+    switch (state) {
+    case SERVER_WAITING_FOR_ALL_STA: return "WAITING_FOR_ALL_STA";
+    case SERVER_ARMED: return "ARMED";
+    case SERVER_RUNNING: return "RUNNING";
+    case SERVER_FINISHED: return "FINISHED";
+    }
+    return "UNKNOWN";
+}
 
 [[noreturn]] void fail_system(const char* operation, int error)
 {
     throw std::system_error(error, std::generic_category(), operation);
 }
 
-timespec read_clock(clockid_t clock, const char* operation)
-{
-    timespec stamp{};
-    if (::clock_gettime(clock, &stamp) == -1) {
-        fail_system(operation, errno);
-    }
-    return stamp;
-}
-
-bool valid_fraction(const timespec& stamp) noexcept
-{
-    return stamp.tv_nsec >= 0 && stamp.tv_nsec < ns_per_second;
-}
-
 std::uint64_t read_monotonic_ns()
 {
-    const auto stamp = read_clock(CLOCK_MONOTONIC, "clock_gettime(CLOCK_MONOTONIC)");
-    if (!valid_fraction(stamp) || stamp.tv_sec < 0) {
+    timespec stamp{};
+    if (::clock_gettime(CLOCK_MONOTONIC, &stamp) == -1) {
+        fail_system("clock_gettime(CLOCK_MONOTONIC)", errno);
+    }
+    if (stamp.tv_nsec < 0 || stamp.tv_nsec >= ns_per_second || stamp.tv_sec < 0) {
         throw std::runtime_error("Invalid CLOCK_MONOTONIC timestamp");
     }
     const auto seconds = static_cast<std::uint64_t>(stamp.tv_sec);
@@ -53,34 +56,6 @@ std::uint64_t read_monotonic_ns()
         throw std::overflow_error("CLOCK_MONOTONIC timestamp exceeds uint64_t nanoseconds");
     }
     return seconds * ns_per_second + fraction;
-}
-
-bool to_realtime_ns(const timespec& stamp, std::int64_t& result) noexcept
-{
-    constexpr auto min = std::numeric_limits<std::int64_t>::min();
-    constexpr auto max = std::numeric_limits<std::int64_t>::max();
-    if (!valid_fraction(stamp) || stamp.tv_sec < min / ns_per_second - 1 ||
-        stamp.tv_sec > max / ns_per_second) {
-        return false;
-    }
-
-    const auto seconds = static_cast<std::int64_t>(stamp.tv_sec);
-    if (seconds < 0) {
-        // Shift one second into the fraction so the product itself cannot underflow.
-        const auto base = (seconds + 1) * ns_per_second;
-        const auto fraction = stamp.tv_nsec - ns_per_second;
-        if (base < min - fraction) {
-            return false;
-        }
-        result = base + fraction;
-    } else {
-        const auto base = seconds * ns_per_second;
-        if (stamp.tv_nsec > max - base) {
-            return false;
-        }
-        result = base + stamp.tv_nsec;
-    }
-    return true;
 }
 
 ssize_t send_datagram(int fd, server_endpoint_t destination, const uint8_t* bytes,
@@ -99,20 +74,14 @@ ssize_t send_datagram(int fd, server_endpoint_t destination, const uint8_t* byte
     return sent;
 }
 
-bool read_rx_timestamp(msghdr& message, std::int64_t& result) noexcept
+std::string format_ipv4(uint32_t host_order)
 {
-    for (auto* cmsg = CMSG_FIRSTHDR(&message); cmsg; cmsg = CMSG_NXTHDR(&message, cmsg)) {
-        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_TIMESTAMPNS) {
-            continue;
-        }
-        timespec stamp{};
-        if (cmsg->cmsg_len != CMSG_LEN(sizeof(stamp))) {
-            return false;
-        }
-        std::memcpy(&stamp, CMSG_DATA(cmsg), sizeof(stamp));
-        return to_realtime_ns(stamp, result);
+    const in_addr addr{htonl(host_order)};
+    char text[INET_ADDRSTRLEN];
+    if (!::inet_ntop(AF_INET, &addr, text, sizeof(text))) {
+        fail_system("format IPv4 address", errno);
     }
-    return false;
+    return text;
 }
 
 } // namespace
@@ -126,8 +95,8 @@ void Controller::work_loop()
     }
     used = true;
 
-    std::exception_ptr execution_error;
     try {
+        resolve_interface();
         init_socket();
         init_protocol();
         while (!finished) {
@@ -155,20 +124,75 @@ void Controller::work_loop()
             }
             if (ready.revents & POLLIN) {
                 handle_rx();
-                handle_timers();
             }
         }
     } catch (...) {
-        execution_error = std::current_exception();
+        shutdown();
+        throw;
     }
 
     shutdown();
-    if (execution_error) {
-        std::rethrow_exception(execution_error);
+    print_results();
+}
+
+void Controller::resolve_interface()
+{
+    ifaddrs* list = nullptr;
+    if (::getifaddrs(&list) == -1) {
+        fail_system("getifaddrs", errno);
     }
-    if (logger_error) {
-        std::rethrow_exception(logger_error);
+
+    bool found = false;
+    bool has_broadcast = false;
+    bool ambiguous = false;
+    uint32_t addr = 0;
+    uint32_t bcast = 0;
+
+    for (const ifaddrs* it = list; it != nullptr; it = it->ifa_next) {
+        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) {
+            continue;
+        }
+        if (config.interface != it->ifa_name) {
+            continue;
+        }
+        const auto this_addr = ntohl(reinterpret_cast<const sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr);
+        if (found && this_addr != addr) {
+            ambiguous = true;
+            continue;
+        }
+        if (!found) {
+            found = true;
+            addr = this_addr;
+        }
+        if ((it->ifa_flags & IFF_BROADCAST) && it->ifa_broadaddr) {
+            const auto this_bcast = ntohl(
+                reinterpret_cast<const sockaddr_in*>(it->ifa_broadaddr)->sin_addr.s_addr);
+            if (has_broadcast && this_bcast != bcast) {
+                ambiguous = true;
+                continue;
+            }
+            has_broadcast = true;
+            bcast = this_bcast;
+        }
     }
+    ::freeifaddrs(list);
+
+    if (!found) {
+        throw std::runtime_error("interface '" + config.interface +
+                                 "' does not exist or has no IPv4 address");
+    }
+    if (!has_broadcast) {
+        throw std::runtime_error("interface '" + config.interface +
+                                 "' has no IPv4 broadcast address");
+    }
+    if (ambiguous) {
+        throw std::runtime_error("interface '" + config.interface +
+                                 "' has ambiguous IPv4 or broadcast configuration");
+    }
+    interface_ipv4 = addr;
+    broadcast_ipv4 = bcast;
+    std::clog << "Interface " << config.interface << ": source " << format_ipv4(interface_ipv4)
+              << ", directed broadcast " << format_ipv4(broadcast_ipv4) << '\n';
 }
 
 void Controller::init_socket()
@@ -181,16 +205,24 @@ void Controller::init_socket()
     if (::setsockopt(socket_fd, SOL_SOCKET, SO_BROADCAST, &enabled, sizeof(enabled)) == -1) {
         fail_system("setsockopt(SO_BROADCAST)", errno);
     }
-    if (::setsockopt(socket_fd, SOL_SOCKET, SO_TIMESTAMPNS, &enabled, sizeof(enabled)) == -1) {
-        fail_system("setsockopt(SO_TIMESTAMPNS)", errno);
+    /* Pin outgoing traffic to the chosen interface when permitted; harmless otherwise. */
+    if (::setsockopt(socket_fd, SOL_SOCKET, SO_BINDTODEVICE,
+                     config.interface.c_str(),
+                     static_cast<socklen_t>(config.interface.size())) == -1) {
+        const int error = errno;
+        if (error != EPERM && error != EACCES && error != ENOPROTOOPT) {
+            fail_system("setsockopt(SO_BINDTODEVICE)", error);
+        }
+        std::clog << "SO_BINDTODEVICE unavailable (errno=" << error
+                  << "); binding to interface IPv4 only\n";
     }
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(PROTOCOL_SERVER_PORT);
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_addr.s_addr = htonl(interface_ipv4);
     if (::bind(socket_fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == -1) {
-        fail_system("bind measurement UDP socket", errno);
+        fail_system("bind measurement UDP socket to interface IPv4", errno);
     }
 }
 
@@ -202,51 +234,48 @@ void Controller::init_protocol()
     ops.send_unicast = send_unicast;
     ops.send_broadcast = send_broadcast;
     ops.monotonic_now_ns = monotonic_now_ns;
-    ops.realtime_now_ns = realtime_now_ns;
     ops.timer_arm = timer_arm;
     ops.timer_cancel = timer_cancel;
-    ops.submit_measurement = submit_measurement;
     ops.experiment_finished = experiment_finished;
     check_protocol_status(server_init(&server, &ops, &config.protocol_config,
                                       stations.data(), stations.size()), "server_init");
+    std::clog << "REINIT broadcast sent; waiting for " << stations.size() << " STA(s)\n";
 }
 
 void Controller::handle_rx()
 {
     std::array<uint8_t, PROTOCOL_MAX_UDP_PAYLOAD> payload;
-    alignas(cmsghdr) unsigned char ancillary[CMSG_SPACE(sizeof(timespec))]{};
-    sockaddr_in source{};
-    iovec data{payload.data(), payload.size()};
-    msghdr message{};
-    message.msg_name = &source;
-    message.msg_namelen = sizeof(source);
-    message.msg_iov = &data;
-    message.msg_iovlen = 1;
-    message.msg_control = ancillary;
-    message.msg_controllen = sizeof(ancillary);
+    while (!finished) {
+        sockaddr_in source{};
+        iovec data{payload.data(), payload.size()};
+        msghdr message{};
+        message.msg_name = &source;
+        message.msg_namelen = sizeof(source);
+        message.msg_iov = &data;
+        message.msg_iovlen = 1;
 
-    const auto received = ::recvmsg(socket_fd, &message, 0);
-    if (received == -1) {
-        const int error = errno;
-        if (error == EINTR || error == EAGAIN || error == EWOULDBLOCK) {
-            return;
+        const auto received = ::recvmsg(socket_fd, &message, 0);
+        if (received == -1) {
+            const int error = errno;
+            if (error == EINTR || error == EAGAIN || error == EWOULDBLOCK) {
+                return;
+            }
+            fail_system("recvmsg measurement UDP socket", error);
         }
-        fail_system("recvmsg measurement UDP socket", error);
-    }
-    if ((message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-        message.msg_namelen < sizeof(source) || source.sin_family != AF_INET) {
-        return;
-    }
+        if (!(message.msg_flags & MSG_TRUNC) &&
+            message.msg_namelen >= sizeof(source) && source.sin_family == AF_INET) {
+            server_event_t event{};
+            event.type = SERVER_EVENT_RX_MESSAGE;
+            event.rx.source = {ntohl(source.sin_addr.s_addr), ntohs(source.sin_port)};
+            event.rx.payload_size = static_cast<size_t>(received);
+            if (protocol_decode(payload.data(), event.rx.payload_size, &event.rx.message)) {
+                dispatch(event);
+            }
+        }
 
-    server_event_t event{};
-    event.type = SERVER_EVENT_RX_MESSAGE;
-    event.rx.source = {ntohl(source.sin_addr.s_addr), ntohs(source.sin_port)};
-    event.rx.payload_size = static_cast<size_t>(received);
-    if (!read_rx_timestamp(message, event.rx.rx_timestamp_ns) ||
-        !protocol_decode(payload.data(), event.rx.payload_size, &event.rx.message)) {
-        return;
+        // Keep start and cutoff timers responsive even under continuous traffic.
+        handle_timers();
     }
-    dispatch(event);
 }
 
 void Controller::handle_timers()
@@ -263,7 +292,6 @@ void Controller::handle_timers()
             return;
         }
 
-        // Dispatch only one snapshot; the handler may replace or cancel the others.
         timers[*due].reset();
         server_event_t event{};
         event.type = timer_events[*due];
@@ -295,9 +323,16 @@ int Controller::get_poll_timeout() const
 
 void Controller::dispatch(const server_event_t& event)
 {
+    const auto previous = server_get_state(&server);
     check_protocol_status(server_handle_event(&server, &event), "server_handle_event");
-    if (!logger_thread.joinable() && server_get_state(&server) >= SERVER_CONFIGURING) {
-        start_logger();
+    const auto current = server_get_state(&server);
+    if (previous != current) {
+        std::clog << "Server state: " << state_name(previous) << " -> " << state_name(current)
+                  << '\n';
+        if (previous == SERVER_WAITING_FOR_ALL_STA && current == SERVER_ARMED) {
+            std::clog << "START_TEST broadcast sent (start_delay_ms="
+                      << config.protocol_config.start_delay_ms << ")\n";
+        }
     }
 }
 
@@ -311,24 +346,44 @@ void Controller::check_protocol_status(server_status_t status, const char* opera
     }
 }
 
-void Controller::start_logger()
+void Controller::print_results() const
 {
-    LoggerConfig settings{config.output_path, server.start_time_ns, config.output_format};
-    logger_thread = std::thread([this, settings = std::move(settings)]() mutable {
-        try {
-            logger_init(std::move(settings), msg_q);
-        } catch (...) {
-            logger_error = std::current_exception();
+    size_t count = 0;
+    const auto* results = server_get_stations(&server, &count);
+    std::cout << "Experiment finished: registered " << count << '/'
+              << config.protocol_config.expected_sta_count << " STA(s)\n";
+    size_t start_acked = 0;
+    size_t with_report = 0;
+    std::uint64_t total_generated = 0;
+    std::uint64_t total_submitted = 0;
+    std::uint64_t total_received = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& sta = results[i];
+        std::cout << format_ipv4(sta.endpoint.ipv4)
+                  << ": start_ack=" << (sta.start_acked ? "yes" : "NO")
+                  << ", received=" << sta.received_count;
+        if (sta.has_report) {
+            std::cout << ", TEST_DONE generated=" << sta.report.generated
+                      << ", submitted=" << sta.report.submitted;
+            total_generated += sta.report.generated;
+            total_submitted += sta.report.submitted;
+            ++with_report;
+        } else {
+            std::cout << ", no TEST_DONE report";
         }
-    });
+        std::cout << '\n';
+        total_received += sta.received_count;
+        if (sta.start_acked) ++start_acked;
+    }
+    std::cout << "Summary: start_acks=" << start_acked << '/' << count
+              << ", final_reports=" << with_report << '/' << count
+              << ", generated=" << total_generated
+              << ", submitted=" << total_submitted
+              << ", received_by_server=" << total_received << '\n';
 }
 
-void Controller::shutdown()
+void Controller::shutdown() noexcept
 {
-    msg_q.close();
-    if (logger_thread.joinable()) {
-        logger_thread.join();
-    }
     if (socket_fd != -1) {
         ::close(socket_fd);
         socket_fd = -1;
@@ -358,9 +413,9 @@ bool Controller::send_broadcast(void* context, uint16_t port, const uint8_t* byt
 {
     auto& self = *static_cast<Controller*>(context);
     try {
-        const auto sent = send_datagram(self.socket_fd, {INADDR_BROADCAST, port}, bytes, size);
+        const auto sent = send_datagram(self.socket_fd, {self.broadcast_ipv4, port}, bytes, size);
         if (sent < 0 || static_cast<size_t>(sent) != size) {
-            fail_system("send REINIT broadcast", sent < 0 ? errno : EIO);
+            fail_system("send directed broadcast", sent < 0 ? errno : EIO);
         }
         return true;
     } catch (...) {
@@ -379,19 +434,6 @@ uint64_t Controller::monotonic_now_ns(void* context) noexcept
     }
 }
 
-bool Controller::realtime_now_ns(void* context, int64_t* result) noexcept
-{
-    try {
-        if (!to_realtime_ns(read_clock(CLOCK_REALTIME, "clock_gettime(CLOCK_REALTIME)"), *result)) {
-            throw std::overflow_error("Invalid or out-of-range CLOCK_REALTIME timestamp");
-        }
-        return true;
-    } catch (...) {
-        static_cast<Controller*>(context)->remember_callback_error();
-        return false;
-    }
-}
-
 bool Controller::timer_arm(void* context, server_timer_t timer, uint64_t deadline) noexcept
 {
     auto& self = *static_cast<Controller*>(context);
@@ -407,20 +449,6 @@ void Controller::timer_cancel(void* context, server_timer_t timer) noexcept
     static_cast<Controller*>(context)->timers[static_cast<size_t>(timer)].reset();
 }
 
-void Controller::submit_measurement(void* context, const server_measurement_t* measurement) noexcept
-{
-    auto& self = *static_cast<Controller*>(context);
-    if (self.callback_error) {
-        return;
-    }
-    try {
-        if (!self.msg_q.push(*measurement)) {
-            throw std::runtime_error("Logger queue is closed; cannot submit accepted measurement");
-        }
-    } catch (...) {
-        self.remember_callback_error();
-    }
-}
 
 void Controller::experiment_finished(void* context, const server_sta_t*, size_t) noexcept
 {

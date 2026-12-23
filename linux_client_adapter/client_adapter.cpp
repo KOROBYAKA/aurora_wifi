@@ -21,6 +21,7 @@ namespace {
 
 constexpr std::int64_t ns_per_second = 1000000000;
 constexpr std::uint64_t ns_per_ms = 1000000;
+constexpr std::uint64_t ns_per_us = 1000;
 constexpr std::array timer_events{CLIENT_EVENT_RETRY_TIMEOUT, CLIENT_EVENT_START_TIME_REACHED,
                                   CLIENT_EVENT_TEST_TIMEOUT};
 
@@ -63,21 +64,15 @@ private:
     sigset_t previous{};
 };
 
-timespec read_clock(clockid_t clock, const char* operation)
-{
-    timespec stamp{};
-    if (::clock_gettime(clock, &stamp) == -1) {
-        fail_system(operation, errno);
-    }
-    if (stamp.tv_nsec < 0 || stamp.tv_nsec >= ns_per_second) {
-        throw std::runtime_error(std::string(operation) + ": invalid nanosecond fraction");
-    }
-    return stamp;
-}
-
 std::uint64_t read_monotonic_ns()
 {
-    const auto stamp = read_clock(CLOCK_MONOTONIC, "clock_gettime(CLOCK_MONOTONIC)");
+    timespec stamp{};
+    if (::clock_gettime(CLOCK_MONOTONIC, &stamp) == -1) {
+        fail_system("clock_gettime(CLOCK_MONOTONIC)", errno);
+    }
+    if (stamp.tv_nsec < 0 || stamp.tv_nsec >= ns_per_second) {
+        throw std::runtime_error("Invalid monotonic nanosecond fraction");
+    }
     const auto fraction = static_cast<std::uint64_t>(stamp.tv_nsec);
     const auto seconds = static_cast<std::uint64_t>(stamp.tv_sec);
     if (stamp.tv_sec < 0 || seconds > (UINT64_MAX - fraction) / ns_per_second) {
@@ -86,24 +81,6 @@ std::uint64_t read_monotonic_ns()
     return seconds * ns_per_second + fraction;
 }
 
-std::int64_t read_realtime_ns()
-{
-    const auto stamp = read_clock(CLOCK_REALTIME, "clock_gettime(CLOCK_REALTIME)");
-    const auto sec = static_cast<std::int64_t>(stamp.tv_sec);
-    const auto fraction = static_cast<std::int64_t>(stamp.tv_nsec);
-    if (sec >= 0 && sec <= (INT64_MAX - fraction) / ns_per_second) {
-        return sec * ns_per_second + fraction;
-    }
-    if (sec < 0 && sec + 1 >= INT64_MIN / ns_per_second) {
-        // Shift a second into the fraction to keep the intermediate product representable.
-        const auto whole = (sec + 1) * ns_per_second;
-        const auto rest = fraction - ns_per_second;
-        if (whole >= INT64_MIN - rest) {
-            return whole + rest;
-        }
-    }
-    throw std::overflow_error("Realtime timestamp does not fit in int64_t nanoseconds");
-}
 
 std::string interface_for(std::uint32_t ipv4)
 {
@@ -193,16 +170,15 @@ void ClientAdapter::work_loop()
 {
     StopSignals stop;
     open_socket();
-    std::fprintf(stderr, "Linux STA listening on UDP %u (tag %u)\n",
+    std::fprintf(stderr, "Linux STA listening on UDP %u (tag %u; simulated TSF from CLOCK_MONOTONIC)\n",
                  static_cast<unsigned>(PROTOCOL_STA_PORT), static_cast<unsigned>(config.sta_tag));
 
     client_ops_t ops{};
     ops.context = this;
     ops.network_init = network_init;
     ops.send_control = send_control;
-    ops.ptp_start = ptp_start;
     ops.monotonic_now_ns = monotonic_now_ns;
-    ops.synchronized_now_ns = synchronized_now_ns;
+    ops.clock_sample = clock_sample;
     ops.timer_arm = timer_arm;
     ops.timer_cancel = timer_cancel;
     ops.generator_configure = generator_configure;
@@ -269,8 +245,12 @@ void ClientAdapter::dispatch(const client_event_t& event)
 {
     const auto previous = client_get_protocol_state(&client);
     check_status(client_handle_event(&client, &event), "client_handle_event");
+    const auto current = client_get_protocol_state(&client);
+    if (previous == CLIENT_PROTOCOL_REGISTERING && current == CLIENT_PROTOCOL_READY) {
+        std::fputs("Registered; ready for START_TEST\n", stderr);
+    }
     // Only the final report's matching ACK returns FINISHED to READY.
-    if (previous == CLIENT_PROTOCOL_FINISHED && client_get_protocol_state(&client) == CLIENT_PROTOCOL_READY) {
+    if (previous == CLIENT_PROTOCOL_FINISHED && current == CLIENT_PROTOCOL_READY) {
         completed = true;
         std::fputs("Experiment complete (TEST_DONE acknowledged)\n", stderr);
     }
@@ -389,7 +369,7 @@ void ClientAdapter::generate_due_packet()
     data.length = static_cast<std::uint16_t>(test.packet_size_bytes - PROTOCOL_TEST_DATA_HEADER_SIZE);
     data.seq_id = static_cast<std::uint32_t>(counters.generated);
     data.sta_tag = config.sta_tag;
-    data.tx_timestamp_ns = read_realtime_ns();
+    data.tx_tsf_us = read_monotonic_ns() / ns_per_us;
     const auto size = protocol_encode(&message, tx_buffer.data(), tx_buffer.size());
     if (size != test.packet_size_bytes) {
         throw std::runtime_error("Could not encode configured TEST_DATA payload");
@@ -409,7 +389,7 @@ void ClientAdapter::generate_due_packet()
         return;
     }
     // Use the original start and skip missed slots, rather than drifting or bursting.
-    // Protocol v2 limits duration and rate to uint16_t, keeping both products in uint64_t.
+    // The protocol limits duration and rate to uint16_t, keeping both products in uint64_t.
     const auto rate = static_cast<std::uint64_t>(test.packet_rate_hz);
     const auto slot = (after_send - start_deadline) * rate / ns_per_second + 1;
     const auto offset = (slot * ns_per_second + rate - 1) / rate;
@@ -440,22 +420,6 @@ bool ClientAdapter::send_control(void* context, client_endpoint_t destination,
     return static_cast<ClientAdapter*>(context)->send_datagram(destination, bytes, size);
 }
 
-bool ClientAdapter::ptp_start(void* context) noexcept
-{
-    auto& self = *static_cast<ClientAdapter*>(context);
-    try {
-        (void)read_realtime_ns();
-        client_event_t event{};
-        event.type = CLIENT_EVENT_PTP_READY;
-        self.defer(event);
-        self.ptp_ready = true;
-        std::fputs("Registered; simulated PTP ready (CLOCK_REALTIME)\n", stderr);
-        return true;
-    } catch (...) {
-        self.remember_error();
-        return false;
-    }
-}
 
 uint64_t ClientAdapter::monotonic_now_ns(void* context) noexcept
 {
@@ -467,17 +431,15 @@ uint64_t ClientAdapter::monotonic_now_ns(void* context) noexcept
     }
 }
 
-bool ClientAdapter::synchronized_now_ns(void* context, int64_t* result) noexcept
+bool ClientAdapter::clock_sample(void* context, protocol_clock_sample_t* sample) noexcept
 {
-    auto& self = *static_cast<ClientAdapter*>(context);
-    if (!self.ptp_ready) {
-        return false;
-    }
     try {
-        *result = read_realtime_ns();
+        const auto now = read_monotonic_ns();
+        sample->tsf_us = now / ns_per_us;
+        sample->monotonic_ns = now;
         return true;
     } catch (...) {
-        self.remember_error();
+        static_cast<ClientAdapter*>(context)->remember_error();
         return false;
     }
 }
@@ -500,8 +462,8 @@ client_configure_result_t ClientAdapter::generator_configure(void* context,
     auto& self = *static_cast<ClientAdapter*>(context);
     self.generator_config = *test;
     self.counters = {};
-    std::fprintf(stderr, "Configured: start %lld ns, %u s, %u Hz, %u B UDP payload\n",
-                 static_cast<long long>(test->start_time_ns), static_cast<unsigned>(test->duration_s),
+    std::fprintf(stderr, "Configured: start TSF %llu us, %u s, %u Hz, %u B UDP payload\n",
+                 static_cast<unsigned long long>(test->start_tsf_us), static_cast<unsigned>(test->duration_s),
                  static_cast<unsigned>(test->packet_rate_hz), static_cast<unsigned>(test->packet_size_bytes));
     return CLIENT_CONFIGURED;
 }
@@ -545,7 +507,6 @@ bool ClientAdapter::reset_services(void* context) noexcept
         std::fputs("REINIT received; resetting Linux STA services\n", stderr);
         self.timers = {};
         self.local_event.reset();
-        self.ptp_ready = false;
         self.next_packet.reset();
         self.generator_config.reset();
         self.counters = {};

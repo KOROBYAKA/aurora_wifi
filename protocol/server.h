@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define SERVER_DEFAULT_START_LEAD_NS UINT64_C(5000000000)
+#define SERVER_DEFAULT_START_DELAY_MS UINT32_C(2000)
 #define SERVER_DEFAULT_RX_GRACE_NS UINT64_C(2000000000)
 
 typedef enum {
@@ -17,7 +17,6 @@ typedef enum {
 
 typedef enum {
     SERVER_WAITING_FOR_ALL_STA,
-    SERVER_CONFIGURING,
     SERVER_ARMED,
     SERVER_RUNNING,
     SERVER_FINISHED
@@ -25,10 +24,10 @@ typedef enum {
 
 typedef struct {
     size_t expected_sta_count;
+    uint32_t start_delay_ms;
     uint16_t duration_s;
     uint16_t packet_rate_hz;
     uint16_t packet_size_bytes;
-    uint64_t start_lead_ns; /* Must be positive; rounded up to whole TSF microseconds. */
     uint64_t rx_grace_ns;
 } server_config_t;
 
@@ -40,23 +39,19 @@ typedef struct {
 typedef struct {
     server_endpoint_t endpoint;
     bool registered;
-    bool start_acked;
-    bool start_pending;
-    uint64_t retry_deadline_ns;
+    bool start_acked; /* Independent acceptance confirmation; no retry is used. */
     uint64_t received_count;
     bool has_report;
     protocol_test_done_t report;
 } server_sta_t;
 
 typedef enum {
-    SERVER_TIMER_RETRY,
     SERVER_TIMER_START,
     SERVER_TIMER_RX_CUTOFF
 } server_timer_t;
 
 typedef enum {
     SERVER_EVENT_RX_MESSAGE,
-    SERVER_EVENT_RETRY_TIMEOUT,
     SERVER_EVENT_START_TIME_REACHED,
     SERVER_EVENT_RX_CUTOFF
 } server_event_type_t;
@@ -73,8 +68,9 @@ typedef struct {
 
 /*
  * All callbacks are required, run on the single owner, and must not re-enter
- * the FSM. Copy any borrowed callback data needed after return. Both send
- * callbacks use the adapter's server port (8080) and report local submission.
+ * the FSM. Copy any borrowed callback data needed after return. Unicast ACKs
+ * use the server's port (8080). The broadcast callback submits one encoded
+ * datagram to the configured directed-broadcast IPv4 and the given UDP port.
  */
 typedef struct {
     void *context;
@@ -83,8 +79,6 @@ typedef struct {
     bool (*send_broadcast)(void *context, uint16_t destination_port,
                            const uint8_t *bytes, size_t size);
     uint64_t (*monotonic_now_ns)(void *context);
-    /* Return false if a usable paired sample is unavailable. */
-    bool (*clock_sample)(void *context, protocol_clock_sample_t *sample);
     /* Arm or replace the one-shot timer of this kind at a monotonic deadline. */
     bool (*timer_arm)(void *context, server_timer_t timer, uint64_t deadline_ns);
     /* Cancellation must also be safe when the timer is inactive. */
@@ -101,14 +95,14 @@ typedef struct {
     server_state_t state;
     server_sta_t *stations;
     size_t sta_count;
-    uint64_t start_tsf_us;
+    uint64_t broadcast_monotonic_ns;
     uint64_t start_deadline_ns;
     uint64_t test_end_deadline_ns;
     uint64_t rx_cutoff_deadline_ns;
     uint8_t start_message[PROTOCOL_START_TEST_SIZE];
 } server_t;
 
-/* Set the default timing; the caller must fill in the STA count and test parameters. */
+/* Set default timing; caller must fill in STA count and test parameters. */
 server_config_t server_default_config(void);
 
 /*
@@ -119,8 +113,10 @@ server_config_t server_default_config(void);
 server_status_t server_init(server_t *server, const server_ops_t *ops,
                             const server_config_t *config, server_sta_t *stations,
                             size_t capacity);
-/* RX events carry decoded messages. TEST_DATA counts at dispatch time from the
- * monotonic start (inclusive) to the cutoff (exclusive), including RX grace.
+
+/* RX events carry decoded messages. TEST_DATA counts from broadcast until the
+ * RX cutoff, since relative scheduling may let valid data arrive before the
+ * nominal start.
  */
 server_status_t server_handle_event(server_t *server, const server_event_t *event);
 server_state_t server_get_state(const server_t *server);

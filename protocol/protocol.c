@@ -51,7 +51,8 @@ static size_t fixed_size(protocol_message_type_t type)
 /* Check wire field ranges only; clock and platform limits are checked by the client. */
 bool protocol_start_test_valid(const protocol_start_test_t *config)
 {
-    return config && config->duration_s > 0 && config->packet_rate_hz > 0 &&
+    return config && config->start_delay_ms > 0 && config->duration_s > 0 &&
+           config->packet_rate_hz > 0 &&
            config->packet_size_bytes >= PROTOCOL_TEST_DATA_HEADER_SIZE &&
            config->packet_size_bytes <= PROTOCOL_MAX_UDP_PAYLOAD;
 }
@@ -81,15 +82,16 @@ size_t protocol_encode(const protocol_message_t *message, uint8_t *buffer,
         if (!protocol_start_test_valid(config)) {
             return 0;
         }
-        write_be(buffer + 2, 8, config->start_tsf_us);
-        write_be(buffer + 10, 2, config->duration_s);
-        write_be(buffer + 12, 2, config->packet_rate_hz);
-        write_be(buffer + 14, 2, config->packet_size_bytes);
+        write_be(buffer + 2, 4, config->start_delay_ms);
+        write_be(buffer + 6, 2, config->duration_s);
+        write_be(buffer + 8, 2, config->packet_rate_hz);
+        write_be(buffer + 10, 2, config->packet_size_bytes);
         break;
     }
     case PROTOCOL_TEST_DATA: {
         const protocol_test_data_t *data = &message->body.test_data;
-        if (data->length > PROTOCOL_MAX_UDP_PAYLOAD - PROTOCOL_TEST_DATA_HEADER_SIZE ||
+        if (data->tx_tsf_us == 0 ||
+            data->length > PROTOCOL_MAX_UDP_PAYLOAD - PROTOCOL_TEST_DATA_HEADER_SIZE ||
             data->length > capacity - size) {
             return 0;
         }
@@ -147,10 +149,10 @@ bool protocol_decode(const uint8_t *buffer, size_t length,
         break;
     case PROTOCOL_START_TEST:
         decoded.body.start_test = (protocol_start_test_t){
-            .start_tsf_us = read_be(buffer + 2, 8),
-            .duration_s = (uint16_t)read_be(buffer + 10, 2),
-            .packet_rate_hz = (uint16_t)read_be(buffer + 12, 2),
-            .packet_size_bytes = (uint16_t)read_be(buffer + 14, 2)
+            .start_delay_ms = (uint32_t)read_be(buffer + 2, 4),
+            .duration_s = (uint16_t)read_be(buffer + 6, 2),
+            .packet_rate_hz = (uint16_t)read_be(buffer + 8, 2),
+            .packet_size_bytes = (uint16_t)read_be(buffer + 10, 2)
         };
         if (!protocol_start_test_valid(&decoded.body.start_test)) {
             return false;
@@ -172,6 +174,9 @@ bool protocol_decode(const uint8_t *buffer, size_t length,
             .tx_tsf_us = read_be(buffer + 8, 8),
             .sta_tag = buffer[16]
         };
+        if (decoded.body.test_data.tx_tsf_us == 0) {
+            return false;
+        }
         break;
     }
     case PROTOCOL_TEST_DONE:

@@ -3,7 +3,7 @@ CFLAGS ?= -O2 -g
 CXXFLAGS ?= -O2 -g
 
 TARGET := $(BUILD_DIR)/measurement_server
-CXX_OBJECTS := $(addprefix $(BUILD_DIR)/,main.o cli.o controller.o logger.o)
+CXX_OBJECTS := $(addprefix $(BUILD_DIR)/,main.o cli.o controller.o)
 C_OBJECTS := $(addprefix $(BUILD_DIR)/,server.o protocol.o)
 OBJECTS := $(CXX_OBJECTS) $(C_OBJECTS)
 DEPS := $(OBJECTS:.o=.d)
@@ -13,10 +13,10 @@ DEPS := $(OBJECTS:.o=.d)
 all: $(TARGET)
 
 $(TARGET): $(OBJECTS)
-	$(CXX) $(LDFLAGS) -pthread -o "$@" $^ $(LDLIBS)
+	$(CXX) $(LDFLAGS) -o "$@" $^ $(LDLIBS)
 
 $(CXX_OBJECTS): $(BUILD_DIR)/%.o: %.cpp | $(BUILD_DIR)
-	$(CXX) $(CPPFLAGS) -I../protocol $(CXXFLAGS) -std=c++17 -pthread -MMD -MP -c "$<" -o "$@"
+	$(CXX) $(CPPFLAGS) -I../protocol $(CXXFLAGS) -std=c++17 -MMD -MP -c "$<" -o "$@"
 
 $(C_OBJECTS): $(BUILD_DIR)/%.o: ../protocol/%.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -MMD -MP -c "$<" -o "$@"

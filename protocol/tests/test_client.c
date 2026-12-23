@@ -5,13 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NS_PER_US UINT64_C(1000)
+#define NS_PER_MS UINT64_C(1000000)
 #define SECOND UINT64_C(1000000000)
 #define MONO_BASE (UINT64_C(100) * SECOND)
-#define TSF_BASE UINT64_C(1700000000000000)
 #define RETRY_PERIOD (2 * SECOND)
-#define START_DEADLINE (MONO_BASE + 5 * SECOND)
-#define END_DEADLINE (START_DEADLINE + 3 * SECOND)
+#define START_DELAY_MS 2000u
+#define DURATION_S 3u
+#define START_DEADLINE (MONO_BASE + (uint64_t)START_DELAY_MS * NS_PER_MS)
+#define END_DEADLINE (START_DEADLINE + (uint64_t)DURATION_S * SECOND)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 static const client_endpoint_t server = { UINT32_C(0xc0000201), 8080 };
@@ -19,9 +20,11 @@ static const client_endpoint_t wrong_sources[] = {
     { UINT32_C(0xc0000202), 8080 },
     { UINT32_C(0xc0000201), 5050 },
 };
-static const protocol_start_test_t config = { TSF_BASE + UINT64_C(5000000), 3, 1000, 256 };
+static const protocol_start_test_t config = { START_DELAY_MS, DURATION_S, 1000, 256 };
+/* Encoded canonical bytes for comparison. */
 static const uint8_t reg_req[] = { 3, 0x01 };
 static const uint8_t ack_start[] = { 3, 0x02, 0x06 };
+/* TEST_DONE wire: generated=513, submitted=511. */
 static const uint8_t test_done[] = {
     3, 0x09, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 1, 0xff
 };
@@ -71,10 +74,6 @@ typedef struct {
 
 typedef struct {
     uint64_t mono_ns;
-    uint64_t tsf_us;
-    uint64_t sample_age_ns;
-    bool sample_available;
-    size_t sample_count;
     bool network_ok;
     bool send_ok;
     bool start_ok;
@@ -127,21 +126,9 @@ static uint64_t monotonic_now(void *context)
     return ((mock_t *)context)->mono_ns;
 }
 
-static bool clock_sample(void *context, protocol_clock_sample_t *sample)
-{
-    mock_t *m = context;
-    ++m->sample_count;
-    if (!m->sample_available) {
-        return false;
-    }
-    *sample = (protocol_clock_sample_t){ m->tsf_us, m->mono_ns - m->sample_age_ns };
-    return true;
-}
-
 static void advance_clocks(mock_t *m, uint64_t elapsed)
 {
     m->mono_ns += elapsed;
-    m->tsf_us += elapsed / NS_PER_US;
 }
 
 static bool timer_arm(void *context, client_timer_t kind, uint64_t deadline)
@@ -271,7 +258,7 @@ static void expect_arm(const fixture_t *f, size_t at, client_timer_t kind,
 static void expect_config(const protocol_start_test_t *actual,
                           const protocol_start_test_t *expected)
 {
-    CHECK(actual->start_tsf_us == expected->start_tsf_us);
+    CHECK(actual->start_delay_ms == expected->start_delay_ms);
     CHECK(actual->duration_s == expected->duration_s);
     CHECK(actual->packet_rate_hz == expected->packet_rate_hz);
     CHECK(actual->packet_size_bytes == expected->packet_size_bytes);
@@ -306,7 +293,7 @@ static void expect_status(fixture_t *f, client_status_t actual, client_status_t 
 static void boot(fixture_t *f, bool network_ok)
 {
     *f = (fixture_t){ .mock = {
-        .mono_ns = MONO_BASE, .tsf_us = TSF_BASE, .sample_available = true,
+        .mono_ns = MONO_BASE,
         .network_ok = network_ok, .send_ok = true, .start_ok = true,
         .stop_ok = true, .reset_ok = true, .configure_result = CLIENT_CONFIGURED,
         .max_packet_size = 1500,
@@ -314,7 +301,7 @@ static void boot(fixture_t *f, bool network_ok)
     const client_ops_t ops = {
         .context = &f->mock, .network_init = network_init, .send_control = send_control,
         .monotonic_now_ns = monotonic_now,
-        .clock_sample = clock_sample, .timer_arm = timer_arm,
+        .timer_arm = timer_arm,
         .timer_cancel = timer_cancel, .generator_configure = generator_configure,
         .generator_start = generator_start, .generator_stop = generator_stop,
         .reset_services = reset_services,
@@ -337,11 +324,12 @@ static void dispatch(fixture_t *f, client_event_t event, client_status_t expecte
     dispatch((f), (client_event_t){ .type = (kind) }, (status), __LINE__)
 #define EVENT(f, kind) EVENT_RESULT((f), (kind), CLIENT_OK)
 
-static void rx(fixture_t *f, client_endpoint_t source, protocol_message_t message,
-               client_status_t expected, int line)
+static void rx_at(fixture_t *f, client_endpoint_t source, protocol_message_t message,
+                  uint64_t rx_mono_ns, client_status_t expected, int line)
 {
     dispatch(f, (client_event_t){
-        .type = CLIENT_EVENT_RX_MESSAGE, .data.rx = { message, source },
+        .type = CLIENT_EVENT_RX_MESSAGE,
+        .data.rx = { .message = message, .source = source, .monotonic_ns = rx_mono_ns },
     }, expected, line);
 }
 
@@ -357,9 +345,11 @@ static protocol_message_t start_message(protocol_start_test_t cfg)
 
 static const protocol_message_t reinit = { .type = PROTOCOL_REINIT };
 
-#define RX_FROM(f, from, message) rx((f), (from), (message), CLIENT_OK, __LINE__)
-#define RX(f, message) RX_FROM((f), server, (message))
-#define RX_FATAL(f, message) rx((f), server, (message), CLIENT_FATAL, __LINE__)
+#define RX_AT(f, source, message, rx_ns) \
+    rx_at((f), (source), (message), (rx_ns), CLIENT_OK, __LINE__)
+#define RX(f, message) rx_at((f), server, (message), (f)->mock.mono_ns, CLIENT_OK, __LINE__)
+#define RX_FATAL(f, message) \
+    rx_at((f), server, (message), (f)->mock.mono_ns, CLIENT_FATAL, __LINE__)
 #define DONE(f, generated, submitted, status) \
     dispatch((f), (client_event_t){ .type = CLIENT_EVENT_GENERATOR_DONE, \
              .data.final_counters = { (generated), (submitted) } }, (status), __LINE__)
@@ -400,11 +390,13 @@ static void ready(fixture_t *f)
     register_client(f);
 }
 
-static void arm_test(fixture_t *f, protocol_start_test_t cfg, uint64_t start,
-                     uint64_t end)
+/* Arm a test from RX time rx_mono_ns, producing start/end deadlines derived from it. */
+static void arm_test_at(fixture_t *f, protocol_start_test_t cfg, uint64_t rx_mono_ns)
 {
     size_t at = f->mock.count;
-    RX(f, start_message(cfg));
+    uint64_t start = rx_mono_ns + (uint64_t)cfg.start_delay_ms * NS_PER_MS;
+    uint64_t end = start + (uint64_t)cfg.duration_s * SECOND;
+    RX_AT(f, server, start_message(cfg), rx_mono_ns);
     CALLS(f, at, CONFIGURE, ARM, ARM, TX);
     expect_config(&f->mock.calls[at].data.generator.config, &cfg);
     bool start_first = f->mock.calls[at + 1].data.timer.kind == CLIENT_TIMER_START;
@@ -412,6 +404,11 @@ static void arm_test(fixture_t *f, protocol_start_test_t cfg, uint64_t start,
     ARM_IS(f, at + (start_first ? 2 : 1), CLIENT_TIMER_END, end);
     TX_IS(f, at + 3, ack_start);
     STATE(f, CLIENT_PROTOCOL_ARMED);
+}
+
+static void arm_test(fixture_t *f, protocol_start_test_t cfg)
+{
+    arm_test_at(f, cfg, f->mock.mono_ns);
 }
 
 static void start_generator(fixture_t *f, uint64_t now)
@@ -453,7 +450,7 @@ static void normal_lifecycle(void)
 {
     fixture_t f;
     ready(&f);
-    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+    arm_test(&f, config);
     duplicate_start(&f);
     STATE(&f, CLIENT_PROTOCOL_ARMED);
 
@@ -467,10 +464,7 @@ static void normal_lifecycle(void)
     ARM_IS(&f, at, CLIENT_TIMER_END, END_DEADLINE);
     STATE(&f, CLIENT_PROTOCOL_ARMED);
 
-    /* A changed or unavailable TSF cannot move the armed monotonic window. */
-    f.mock.tsf_us -= UINT64_C(20000000);
     start_generator(&f, START_DEADLINE + 1);
-    f.mock.sample_available = false;
     duplicate_start(&f);
     STATE(&f, CLIENT_PROTOCOL_RUNNING);
     at = f.mock.count;
@@ -502,7 +496,15 @@ static void normal_lifecycle(void)
     CALLS(&f, at, CANCEL);
     check_retry_cancel(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
+    /* Returning to READY after ACK(TEST_DONE) does not permit a second test.
+     * An identical duplicate is still re-acknowledged (idempotent). */
     duplicate_start(&f);
+    STATE(&f, CLIENT_PROTOCOL_READY);
+    at = f.mock.count;
+    protocol_start_test_t different = config;
+    different.packet_size_bytes = 512;
+    RX(&f, start_message(different));
+    NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
 }
 
@@ -529,7 +531,7 @@ static void reliable_exchanges(void)
             register_client(&f);
         }
         if (cases[i].type == PROTOCOL_TEST_DONE) {
-            arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+            arm_test(&f, config);
             start_generator(&f, START_DEADLINE);
             end_test(&f, CLIENT_EVENT_TEST_TIMEOUT, END_DEADLINE);
         }
@@ -568,14 +570,14 @@ static void reliable_exchanges(void)
                                          first_deadline + 9 * SECOND };
         for (size_t j = 0; j < ARRAY_SIZE(retry_times); ++j) {
             at = f.mock.count;
-            f.mock.send_ok = j != 0; /* The first retry fails locally as well. */
+            f.mock.send_ok = j != 0;
             AT(&f, retry_times[j], CLIENT_EVENT_RETRY_TIMEOUT);
             CALLS(&f, at, TX, ARM);
             expect_tx(&f, at, initial->data.tx.bytes, initial->data.tx.size, __LINE__);
             ARM_IS(&f, at + 1, CLIENT_TIMER_RETRY, retry_times[j] + RETRY_PERIOD);
             STATE(&f, cases[i].waiting);
             if (j == 1) {
-                /* A second hint at the late delivery time must not catch up. */
+                /* An early notification must not catch up. */
                 at = f.mock.count;
                 EVENT(&f, CLIENT_EVENT_RETRY_TIMEOUT);
                 CALLS(&f, at, ARM);
@@ -622,23 +624,19 @@ static void rejects_invalid_and_out_of_state(void)
     RX(&f, ack(PROTOCOL_START_TEST));
     NO_CALLS(&f, at);
 
+    /* Invalid wire-range fields are rejected silently without preparing anything. */
     const protocol_start_test_t invalid[] = {
-        { config.start_tsf_us, 0, 1000, 256 },
-        { config.start_tsf_us, 3, 0, 256 },
-        { config.start_tsf_us, 3, 1000, 16 },
-        { config.start_tsf_us, 3, 1000, 65508 },
-        { TSF_BASE, 3, 1000, 256 },
-        { TSF_BASE - 1, 3, 1000, 256 },
+        { 0, DURATION_S, 1000, 256 },           /* zero start delay */
+        { START_DELAY_MS, 0, 1000, 256 },       /* zero duration */
+        { START_DELAY_MS, DURATION_S, 0, 256 }, /* zero rate */
+        { START_DELAY_MS, DURATION_S, 1000, 16 },    /* too small */
+        { START_DELAY_MS, DURATION_S, 1000, 65508 }, /* too large */
     };
     for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i) {
         RX(&f, start_message(invalid[i]));
         NO_CALLS(&f, at);
         STATE(&f, CLIENT_PROTOCOL_READY);
     }
-    f.mock.sample_available = false;
-    RX(&f, start_message(config));
-    NO_CALLS(&f, at);
-    f.mock.sample_available = true;
 
     protocol_start_test_t unsupported = config;
     unsupported.packet_size_bytes = 1501;
@@ -649,14 +647,15 @@ static void rejects_invalid_and_out_of_state(void)
 
     /* A failed ACK submission must not undo the committed test. */
     f.mock.send_ok = false;
-    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+    arm_test(&f, config);
     f.mock.send_ok = true;
     duplicate_start(&f);
+    /* Conflicting duplicates are ignored, no new preparation. */
     const protocol_start_test_t different[] = {
-        { config.start_tsf_us + 1, 3, 1000, 256 },
-        { config.start_tsf_us, 4, 1000, 256 },
-        { config.start_tsf_us, 3, 1001, 256 },
-        { config.start_tsf_us, 3, 1000, 257 },
+        { START_DELAY_MS + 1, DURATION_S, 1000, 256 },
+        { START_DELAY_MS, DURATION_S + 1, 1000, 256 },
+        { START_DELAY_MS, DURATION_S, 1001, 256 },
+        { START_DELAY_MS, DURATION_S, 1000, 257 },
     };
     at = f.mock.count;
     for (size_t i = 0; i < ARRAY_SIZE(different); ++i) {
@@ -670,71 +669,40 @@ static void rejects_invalid_and_out_of_state(void)
     RX(&f, ack(PROTOCOL_TEST_DONE));
     STATE(&f, CLIENT_PROTOCOL_READY);
 
+    /* After returning to READY, another START_TEST with a different config is not accepted. */
     at = f.mock.count;
-    protocol_start_test_t new_future = config;
-    new_future.start_tsf_us = TSF_BASE + UINT64_C(20000000);
-    RX(&f, start_message(new_future));
+    protocol_start_test_t other = config;
+    other.packet_size_bytes = 300;
+    RX(&f, start_message(other));
     NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
 }
 
-static void checks_actual_monotonic_time(void)
+static void expired_start_delay(void)
 {
+    /* start_delay_ms fits but the adapter's rx_monotonic_ns is so stale that
+     * the derived start deadline is already in the past at dispatch time. */
     fixture_t f;
     ready(&f);
     protocol_start_test_t near_start = config;
-    near_start.start_tsf_us = TSF_BASE + 1;
+    near_start.start_delay_ms = 1; /* 1 ms = 1_000_000 ns */
     const size_t at = f.mock.count;
 
     scenario = "mapped start is already stale";
-    f.mock.sample_age_ns = NS_PER_US + 1;
-    RX(&f, start_message(near_start));
+    uint64_t stale_rx = f.mock.mono_ns - NS_PER_MS - 1;
+    rx_at(&f, server, start_message(near_start), stale_rx, CLIENT_OK, __LINE__);
     NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
 
     scenario = "mapped start is due now";
-    f.mock.sample_age_ns = NS_PER_US;
-    RX(&f, start_message(near_start));
+    uint64_t due_rx = f.mock.mono_ns - NS_PER_MS;
+    rx_at(&f, server, start_message(near_start), due_rx, CLIENT_OK, __LINE__);
     NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
 
     scenario = "mapped start is one nanosecond in the future";
-    f.mock.sample_age_ns = NS_PER_US - 1;
-    arm_test(&f, near_start, MONO_BASE + 1, MONO_BASE + 1 + 3 * SECOND);
-}
-
-static void common_start(void)
-{
-    const struct {
-        uint64_t elapsed_us;
-        uint64_t monotonic_offset_ns;
-        uint64_t sample_age_ns;
-    } clocks[] = {
-        { 1234, 17 * SECOND, 700 },
-        { 3456789, 41 * SECOND + 15, 4321 },
-    };
-    for (size_t i = 0; i < ARRAY_SIZE(clocks); ++i) {
-        fixture_t f;
-        ready(&f);
-        CHECK(f.mock.sample_count == 0);
-        const uint64_t offset = clocks[i].monotonic_offset_ns;
-        f.mock.tsf_us = TSF_BASE + clocks[i].elapsed_us;
-        f.mock.sample_age_ns = clocks[i].sample_age_ns;
-        f.mock.mono_ns = MONO_BASE + offset + clocks[i].elapsed_us * NS_PER_US +
-            f.mock.sample_age_ns;
-
-        /* Same TSF start despite different sample times and local clock epochs. */
-        arm_test(&f, config, START_DEADLINE + offset, END_DEADLINE + offset);
-        CHECK(f.mock.sample_count == 1);
-        f.mock.sample_available = false;
-        duplicate_start(&f);
-        CHECK(f.mock.sample_count == 1);
-
-        size_t at = f.mock.count;
-        AT(&f, START_DEADLINE + offset, CLIENT_EVENT_START_TIME_REACHED);
-        CALLS(&f, at, START);
-        CHECK(f.mock.calls[at].data.generator.end_deadline == END_DEADLINE + offset);
-    }
+    uint64_t future_rx = f.mock.mono_ns - NS_PER_MS + 1;
+    arm_test_at(&f, near_start, future_rx);
 }
 
 static void rejects_deadline_overflow(void)
@@ -742,21 +710,20 @@ static void rejects_deadline_overflow(void)
     fixture_t f;
     ready(&f);
     size_t at = f.mock.count;
+
     scenario = "end deadline overflow";
-    f.mock.mono_ns = UINT64_MAX - 6 * SECOND;
-    RX(&f, start_message(config));
+    protocol_start_test_t long_test = config;
+    long_test.duration_s = UINT16_MAX;
+    uint64_t late_rx = UINT64_MAX - (uint64_t)START_DELAY_MS * NS_PER_MS - SECOND;
+    rx_at(&f, server, start_message(long_test), late_rx, CLIENT_OK, __LINE__);
     NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
+
     scenario = "start deadline overflow";
-    f.mock.mono_ns = UINT64_MAX - 4 * SECOND;
-    RX(&f, start_message(config));
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_READY);
-    scenario = "microsecond-to-nanosecond conversion overflow";
-    f.mock.mono_ns = MONO_BASE;
-    protocol_start_test_t far_future = config;
-    far_future.start_tsf_us = TSF_BASE + UINT64_MAX / NS_PER_US + 1;
-    RX(&f, start_message(far_future));
+    protocol_start_test_t long_delay = config;
+    long_delay.start_delay_ms = UINT32_MAX;
+    uint64_t late_rx2 = UINT64_MAX - 1000;
+    rx_at(&f, server, start_message(long_delay), late_rx2, CLIENT_OK, __LINE__);
     NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
 }
@@ -769,7 +736,7 @@ static void elapsed_window_both_orders(void)
         scenario = i == 0 ? "start hint first at end" : "end hint first after end";
         fixture_t f;
         ready(&f);
-        arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+        arm_test(&f, config);
         end_test(&f, timers[i], END_DEADLINE + i);
         size_t at = f.mock.count;
         EVENT(&f, timers[1 - i]);
@@ -793,7 +760,7 @@ static void invalid_final_counters(void)
         scenario = started ? "submitted exceeds generated" : "never started, nonzero generated";
         fixture_t f;
         ready(&f);
-        arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+        arm_test(&f, config);
         if (started) {
             start_generator(&f, START_DEADLINE);
         }
@@ -812,7 +779,7 @@ static void source_validation(void)
     size_t at = f.mock.count;
     for (size_t i = 0; i < ARRAY_SIZE(wrong_sources); ++i) {
         scenario = i == 0 ? "ACK: wrong IP" : "ACK: wrong port";
-        RX_FROM(&f, wrong_sources[i], ack(PROTOCOL_REG_REQ));
+        RX_AT(&f, wrong_sources[i], ack(PROTOCOL_REG_REQ), f.mock.mono_ns);
         NO_CALLS(&f, at);
         STATE(&f, CLIENT_PROTOCOL_REGISTERING);
     }
@@ -821,18 +788,18 @@ static void source_validation(void)
     at = f.mock.count;
     for (size_t i = 0; i < ARRAY_SIZE(wrong_sources); ++i) {
         scenario = i == 0 ? "new START_TEST: wrong IP" : "new START_TEST: wrong port";
-        RX_FROM(&f, wrong_sources[i], start_message(config));
+        RX_AT(&f, wrong_sources[i], start_message(config), f.mock.mono_ns);
         NO_CALLS(&f, at);
         STATE(&f, CLIENT_PROTOCOL_READY);
     }
-    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+    arm_test(&f, config);
     at = f.mock.count;
     for (size_t i = 0; i < ARRAY_SIZE(wrong_sources); ++i) {
         scenario = i == 0 ? "duplicate START_TEST: wrong IP" : "duplicate START_TEST: wrong port";
-        RX_FROM(&f, wrong_sources[i], start_message(config));
+        RX_AT(&f, wrong_sources[i], start_message(config), f.mock.mono_ns);
         NO_CALLS(&f, at);
         scenario = i == 0 ? "REINIT: wrong IP" : "REINIT: wrong port";
-        RX_FROM(&f, wrong_sources[i], reinit);
+        RX_AT(&f, wrong_sources[i], reinit, f.mock.mono_ns);
         NO_CALLS(&f, at);
         STATE(&f, CLIENT_PROTOCOL_ARMED);
     }
@@ -857,7 +824,7 @@ static void reinit_clears_lifecycle(void)
             EVENT(&f, CLIENT_EVENT_NETWORK_READY);
         } else {
             ready(&f);
-            arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+            arm_test(&f, config);
             start_generator(&f, START_DEADLINE);
             if (i >= 2) {
                 end_test(&f, CLIENT_EVENT_TEST_TIMEOUT, END_DEADLINE);
@@ -868,7 +835,6 @@ static void reinit_clears_lifecycle(void)
         }
         size_t at = f.mock.count;
         RX(&f, reinit);
-        /* The reset callback, not the FSM, cancels old timers and drops old events. */
         CALLS(&f, at, RESET, NETWORK);
         STATE(&f, CLIENT_PROTOCOL_IDLE);
         if (i == 0) {
@@ -881,9 +847,7 @@ static void reinit_clears_lifecycle(void)
         register_client(&f);
         protocol_start_test_t new_config = config;
         new_config.packet_size_bytes = 512;
-        new_config.start_tsf_us = f.mock.tsf_us + UINT64_C(6000000);
-        uint64_t start = f.mock.mono_ns + 6 * SECOND;
-        arm_test(&f, new_config, start, start + 3 * SECOND);
+        arm_test(&f, new_config);
     }
 }
 
@@ -935,10 +899,9 @@ static void local_failures(void)
     scenario = "start passes during preparation";
     ready(&f);
     at = f.mock.count;
-    f.mock.configure_elapsed_ns = 5 * SECOND;
+    f.mock.configure_elapsed_ns = (uint64_t)(START_DELAY_MS + 100) * NS_PER_MS;
     RX_FATAL(&f, start_message(config));
     CALL(&f, at, CONFIGURE);
-    /* The implementation may recheck before arming timers or just before committing. */
     CHECK(f.mock.count <= at + 3);
     for (size_t i = at + 1; i < f.mock.count; ++i) {
         CALL(&f, i, ARM);
@@ -947,13 +910,13 @@ static void local_failures(void)
     scenario = "start passes during timer arms";
     ready(&f);
     at = f.mock.count;
-    f.mock.arm_elapsed_ns = 5 * SECOND / 2;
+    f.mock.arm_elapsed_ns = (uint64_t)(START_DELAY_MS / 2 + 100) * NS_PER_MS;
     RX_FATAL(&f, start_message(config));
     CALLS(&f, at, CONFIGURE, ARM, ARM);
 
     scenario = "generator start";
     ready(&f);
-    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+    arm_test(&f, config);
     at = f.mock.count;
     f.mock.start_ok = false;
     at_time(&f, START_DEADLINE, CLIENT_EVENT_START_TIME_REACHED, CLIENT_FATAL, __LINE__);
@@ -961,7 +924,7 @@ static void local_failures(void)
 
     scenario = "generator finalization";
     ready(&f);
-    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+    arm_test(&f, config);
     start_generator(&f, START_DEADLINE);
     at = f.mock.count;
     f.mock.stop_ok = false;
@@ -970,7 +933,7 @@ static void local_failures(void)
 
     scenario = "serialized reset";
     ready(&f);
-    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
+    arm_test(&f, config);
     at = f.mock.count;
     f.mock.reset_ok = false;
     RX_FATAL(&f, reinit);
@@ -993,8 +956,7 @@ int main(void)
         { "normal lifecycle", normal_lifecycle },
         { "reliable exchanges", reliable_exchanges },
         { "invalid and out-of-state events", rejects_invalid_and_out_of_state },
-        { "actual monotonic deadline check", checks_actual_monotonic_time },
-        { "common TSF start", common_start },
+        { "expired start delay", expired_start_delay },
         { "deadline arithmetic", rejects_deadline_overflow },
         { "elapsed window", elapsed_window_both_orders },
         { "invalid final counters", invalid_final_counters },

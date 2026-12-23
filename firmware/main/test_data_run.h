@@ -15,7 +15,10 @@ typedef struct {
 typedef struct {
     void *context;
     uint64_t (*monotonic_ns)(void *);
-    bool (*timestamp_ns)(void *, int64_t *);
+    /* Fills a nonzero placeholder for the TEST_DATA tx_tsf_us slot; the real
+     * TSF is written by submit() just before the UDP send. Returning false
+     * skips this slot entirely (no generated/submitted increment). */
+    bool (*timestamp_placeholder)(void *, uint64_t *);
     bool (*submit)(void *, const uint8_t *, size_t);
 } test_data_io_t;
 

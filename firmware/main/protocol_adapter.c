@@ -7,12 +7,12 @@
 #include "client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 #include "networking.h"
-#include "ptp.h"
 #include "test_generator.h"
 
 #define NS_PER_US UINT64_C(1000)
@@ -39,7 +39,6 @@ static struct {
     uint32_t server_ipv4;
     uint8_t sta_tag;
     bool network_pending;
-    bool ptp_pending;
     bool generator_pending;
     bool failed;
     timer_slot_t timers[sizeof(timer_events) / sizeof(timer_events[0])];
@@ -49,12 +48,6 @@ static uint64_t monotonic_now_ns(void *context)
 {
     (void)context;
     return (uint64_t)esp_timer_get_time() * NS_PER_US;
-}
-
-static bool synchronized_now_ns(void *context, int64_t *now_ns)
-{
-    (void)context;
-    return ptp_now_ns(now_ns);
 }
 
 static bool network_init(void *context)
@@ -75,31 +68,6 @@ static bool send_control(void *context, client_endpoint_t server, const uint8_t 
     }
     ESP_LOGW(TAG, "Control UDP submission failed (errno=%d)", errno);
     return false; // Retry policy is owned by the client.
-}
-
-static bool start_ptp(void *context)
-{
-    (void)context;
-    if (adapter.failed) {
-        return false;
-    }
-    const esp_err_t err = ptp_start();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "PTP start failed: %s", esp_err_to_name(err));
-        return false;
-    }
-    adapter.ptp_pending = true;
-    ESP_LOGI(TAG, "Registration acknowledged; waiting for PTP");
-    return true;
-}
-
-static void refresh_ptp(void *context)
-{
-    (void)context;
-    const esp_err_t err = ptp_resync();
-    if (err != ESP_OK) {
-        ESP_LOGD(TAG, "PTP refresh skipped: %s", esp_err_to_name(err));
-    }
 }
 
 static void timer_wakeup(void *arg)
@@ -190,7 +158,6 @@ static bool reset_services(void *context)
 {
     (void)context;
     adapter.network_pending = false;
-    adapter.ptp_pending = false;
     adapter.generator_pending = false;
     bool ok = true;
     for (size_t i = 0; i < sizeof(adapter.timers) / sizeof(adapter.timers[0]); ++i) {
@@ -202,13 +169,9 @@ static bool reset_services(void *context)
     if (!generator_stopped) {
         ESP_LOGE(TAG, "Generator did not quiesce; keeping its socket open");
     }
-    const esp_err_t err = ptp_stop();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "PTP stop failed: %s", esp_err_to_name(err));
-        ok = false;
-    }
     if (generator_stopped && adapter.socket_fd >= 0) {
-        // Drop buffered datagrams from the abandoned lifecycle without waiting for RX to go idle.
+        /* Drop buffered datagrams from the abandoned lifecycle without
+         * waiting for RX to go idle. */
         if (close(adapter.socket_fd) != 0) {
             ESP_LOGE(TAG, "Measurement socket close failed: errno=%d", errno);
             ok = false;
@@ -223,9 +186,8 @@ static const char *state_name(client_protocol_state_t state)
 {
     static const char *const names[] = {
         [CLIENT_PROTOCOL_IDLE] = "IDLE", [CLIENT_PROTOCOL_REGISTERING] = "REGISTERING",
-        [CLIENT_PROTOCOL_SYNCHRONIZING] = "SYNCHRONIZING", [CLIENT_PROTOCOL_READY] = "READY",
-        [CLIENT_PROTOCOL_ARMED] = "ARMED", [CLIENT_PROTOCOL_RUNNING] = "RUNNING",
-        [CLIENT_PROTOCOL_FINISHED] = "FINISHED",
+        [CLIENT_PROTOCOL_READY] = "READY", [CLIENT_PROTOCOL_ARMED] = "ARMED",
+        [CLIENT_PROTOCOL_RUNNING] = "RUNNING", [CLIENT_PROTOCOL_FINISHED] = "FINISHED",
     };
     return names[state];
 }
@@ -241,15 +203,16 @@ static void dispatch(const client_event_t *event)
     }
     const client_protocol_state_t current = client_get_protocol_state(&adapter.client);
     if (event->type == CLIENT_EVENT_RX_MESSAGE && event->data.rx.message.type == PROTOCOL_REINIT) {
-        ESP_LOGI(TAG, "REINIT complete; restarting registration");
+        ESP_LOGI(TAG, "REINIT received; restarting lifecycle");
     }
     if (previous != current) {
         ESP_LOGI(TAG, "State: %s -> %s", state_name(previous), state_name(current));
         if (current == CLIENT_PROTOCOL_ARMED) {
             const protocol_start_test_t *cfg = &event->data.rx.message.body.start_test;
-            ESP_LOGI(TAG, "Accepted test: start=%" PRId64 " ns, %u s, %u Hz, %u B, tag=%u",
-                     cfg->start_time_ns, (unsigned)cfg->duration_s, (unsigned)cfg->packet_rate_hz,
-                     (unsigned)cfg->packet_size_bytes, (unsigned)adapter.sta_tag);
+            ESP_LOGI(TAG, "Accepted test: delay=%" PRIu32 " ms, %u s, %u Hz, %u B, tag=%u",
+                     (uint32_t)cfg->start_delay_ms, (unsigned)cfg->duration_s,
+                     (unsigned)cfg->packet_rate_hz, (unsigned)cfg->packet_size_bytes,
+                     (unsigned)adapter.sta_tag);
         } else if (previous == CLIENT_PROTOCOL_FINISHED && current == CLIENT_PROTOCOL_READY) {
             ESP_LOGI(TAG, "Experiment complete; TEST_DONE acknowledged");
         }
@@ -282,26 +245,37 @@ static void service_timers(void)
     }
 }
 
+/* True once the station is associated and a nonzero TSF is tracked. */
+static bool ready_for_registration(uint32_t *ipv4, uint64_t *tsf_us)
+{
+    if (!wifi_sta_ipv4(ipv4)) {
+        return false;
+    }
+    uint64_t tsf = 0;
+    if (esp_wifi_get_tsf_time(WIFI_IF_STA, &tsf) != ESP_OK || tsf == 0) {
+        return false;
+    }
+    *tsf_us = tsf;
+    return true;
+}
+
 static void service_local_events(void)
 {
-    uint32_t local_ip;
-    if (adapter.network_pending && wifi_sta_ipv4(&local_ip)) {
+    uint32_t local_ip = 0;
+    uint64_t tsf_us = 0;
+    if (adapter.network_pending && ready_for_registration(&local_ip, &tsf_us)) {
         adapter.socket_fd = init_udp_socket(PROTOCOL_STA_PORT);
         const client_endpoint_t server = {adapter.server_ipv4, PROTOCOL_SERVER_PORT};
-        if (adapter.socket_fd < 0 || !test_generator_attach(adapter.socket_fd, server, adapter.sta_tag, adapter.task)) {
+        if (adapter.socket_fd < 0 ||
+            !test_generator_attach(adapter.socket_fd, server, adapter.sta_tag, adapter.task)) {
             ESP_LOGE(TAG, "Could not prepare the shared measurement socket");
             adapter.failed = true;
             return;
         }
         adapter.network_pending = false;
-        ESP_LOGI(TAG, "Measurement socket ready on UDP %u", (unsigned)PROTOCOL_STA_PORT);
+        ESP_LOGI(TAG, "Measurement socket ready on UDP %u; TSF=%" PRIu64 " us",
+                 (unsigned)PROTOCOL_STA_PORT, tsf_us);
         const client_event_t event = {.type = CLIENT_EVENT_NETWORK_READY};
-        dispatch(&event);
-    }
-    if (!adapter.failed && adapter.ptp_pending && ptp_is_synchronized()) {
-        adapter.ptp_pending = false;
-        ESP_LOGI(TAG, "Initial PTP synchronization complete");
-        const client_event_t event = {.type = CLIENT_EVENT_PTP_READY};
         dispatch(&event);
     }
     client_event_t event;
@@ -313,7 +287,9 @@ static void service_local_events(void)
     }
 }
 
-/* True when a datagram was consumed, even if it wasn't valid. */
+/* True when a datagram was consumed, even if it wasn't valid. The local
+ * monotonic timestamp is sampled immediately after recvmsg so the client
+ * can derive relative START_TEST deadlines from it. */
 static bool receive_control(void)
 {
     // START_TEST is the largest server-to-STA control message.
@@ -324,6 +300,10 @@ static bool receive_control(void)
         .msg_name = &source, .msg_namelen = sizeof(source), .msg_iov = &buffer, .msg_iovlen = 1,
     };
     const ssize_t size = recvmsg(adapter.socket_fd, &datagram, MSG_DONTWAIT);
+    /* Sample the local monotonic clock as early as possible, before any
+     * deferred processing, so START_TEST deadlines reflect the actual
+     * reception instant. */
+    const uint64_t rx_mono_ns = (uint64_t)esp_timer_get_time() * NS_PER_US;
     if (size < 0) {
         if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             ESP_LOGE(TAG, "Measurement recvmsg failed: errno=%d", errno);
@@ -331,14 +311,21 @@ static bool receive_control(void)
         }
         return false;
     }
+    /* Accept unicast ACKs addressed to this STA and broadcast START_TEST /
+     * REINIT (bound socket receives both). Discard anything whose source
+     * endpoint is not the configured server. */
     if ((datagram.msg_flags & MSG_TRUNC) || (size_t)size > sizeof(bytes) ||
         datagram.msg_namelen < sizeof(source) || source.sin_family != AF_INET ||
-        ntohl(source.sin_addr.s_addr) != adapter.server_ipv4 || ntohs(source.sin_port) != PROTOCOL_SERVER_PORT) {
+        ntohl(source.sin_addr.s_addr) != adapter.server_ipv4 ||
+        ntohs(source.sin_port) != PROTOCOL_SERVER_PORT) {
         return true;
     }
     client_event_t event = {
         .type = CLIENT_EVENT_RX_MESSAGE,
-        .data.rx.source = {adapter.server_ipv4, PROTOCOL_SERVER_PORT},
+        .data.rx = {
+            .source = {adapter.server_ipv4, PROTOCOL_SERVER_PORT},
+            .monotonic_ns = rx_mono_ns,
+        },
     };
     if (protocol_decode(bytes, (size_t)size, &event.data.rx.message)) {
         dispatch(&event);
@@ -364,8 +351,7 @@ static void protocol_task(void *arg)
     }
     const client_ops_t ops = {
         .network_init = network_init, .send_control = send_control,
-        .ptp_start = start_ptp, .ptp_resync = refresh_ptp,
-        .monotonic_now_ns = monotonic_now_ns, .synchronized_now_ns = synchronized_now_ns,
+        .monotonic_now_ns = monotonic_now_ns,
         .timer_arm = timer_arm, .timer_cancel = timer_cancel,
         .generator_configure = prepare_generator, .generator_start = start_generator,
         .generator_stop = stop_generator, .reset_services = reset_services,
@@ -384,7 +370,7 @@ static void protocol_task(void *arg)
             ++received;
         }
         if (!adapter.failed && received < RX_BUDGET) {
-            // lwIP RX and Wi-Fi/PTP readiness have no task notification. A bounded wait
+            // lwIP RX and Wi-Fi readiness have no task notification. A bounded wait
             // checks them again, while protocol timers and the generator can wake us early.
             ulTaskNotifyTake(pdTRUE, 1);
         }

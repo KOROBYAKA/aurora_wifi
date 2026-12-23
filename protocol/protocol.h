@@ -10,12 +10,12 @@ extern "C" {
 #endif
 
 enum {
-    PROTOCOL_VERSION = 3, /* Wire timestamps use TSF microseconds. */
+    PROTOCOL_VERSION = 3, /* Relative scheduling; TSF only inside TEST_DATA. */
     PROTOCOL_SERVER_PORT = 8080,
     PROTOCOL_STA_PORT = 5050,
     PROTOCOL_HEADER_SIZE = 2,
     PROTOCOL_ACK_SIZE = 3,
-    PROTOCOL_START_TEST_SIZE = 16,
+    PROTOCOL_START_TEST_SIZE = 12,
     PROTOCOL_TEST_DATA_HEADER_SIZE = 17,
     PROTOCOL_TEST_DONE_SIZE = 18,
     PROTOCOL_MAX_UDP_PAYLOAD = 65507
@@ -31,23 +31,17 @@ typedef enum {
     PROTOCOL_REINIT = 0x0C
 } protocol_message_type_t;
 
-/* The association's TSF paired with the same clock used for monotonic deadlines. */
 typedef struct {
-    uint64_t tsf_us;
-    uint64_t monotonic_ns;
-} protocol_clock_sample_t;
-
-typedef struct {
-    uint64_t start_tsf_us;
+    uint32_t start_delay_ms; /* Relative delay from STA reception; zero is invalid. */
     uint16_t duration_s;
     uint16_t packet_rate_hz;
     uint16_t packet_size_bytes;
 } protocol_start_test_t;
 
 typedef struct {
-    uint16_t length; /* Zero padding bytes, excluding the fixed header. */
+    uint16_t length; /* Padding bytes, excluding the fixed header. */
     uint32_t seq_id;
-    uint64_t tx_tsf_us;
+    uint64_t tx_tsf_us; /* Associated-AP TSF in microseconds; zero is invalid. */
     uint8_t sta_tag; /* Measurement metadata, not station identity. */
 } protocol_test_data_t;
 
@@ -66,10 +60,10 @@ typedef struct {
     } body;
 } protocol_message_t;
 
-/* Validates wire field ranges, not the clock or platform limits. */
+/* Validates wire field ranges only; does not check the clock or platform limits. */
 bool protocol_start_test_valid(const protocol_start_test_t *config);
 
-/* Returns the encoded length, or zero for an invalid message or short buffer. */
+/* Return the encoded length, or zero for an invalid message or short buffer. */
 size_t protocol_encode(const protocol_message_t *message, uint8_t *buffer,
                        size_t capacity);
 
