@@ -261,7 +261,7 @@ static void expect_finished_silence(fixture_t *f)
     control(f, unknown, PROTOCOL_REG_REQ);
     report(f, a, 9, 6);
     ack(f, a, PROTOCOL_START_TEST);
-    data(f, a, 0, DATA_HEADER, UINT64_C(1), 99, 0);
+    data(f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 99, 0);
     dispatch(f, (server_event_t){ .type = SERVER_EVENT_START_TIME_REACHED });
     dispatch(f, (server_event_t){ .type = SERVER_EVENT_RX_CUTOFF });
     CHECK(f->mock.tx_count == sends);
@@ -303,7 +303,7 @@ static void test_one_sta(bool ack_before_start)
     }
 
     /* Data arriving in ARMED before nominal start is drained per spec. */
-    data(&f, a, 0, DATA_HEADER, UINT64_C(1), 1, 0);
+    data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 1, 0);
     CHECK(sta->received_count == 1);
 
     f.mock.mono_ns = MONO_START;
@@ -317,15 +317,16 @@ static void test_one_sta(bool ack_before_start)
     ack(&f, a, PROTOCOL_START_TEST);
     CHECK(f.mock.tx_count == at);
 
-    data(&f, unknown, 0, DATA_HEADER, UINT64_C(1), 11, 0);
-    data(&f, wrong_port, 0, DATA_HEADER, UINT64_C(1), 11, 0xff);
-    data(&f, a, 1, DATA_HEADER, UINT64_C(1), 11, 0);      /* length mismatch */
-    data(&f, a, 0, DATA_HEADER - 1, UINT64_C(1), 11, 0);  /* too small */
-    data(&f, a, 0, DATA_HEADER + 1, UINT64_C(1), 11, 0);  /* too large length */
-    data(&f, a, PACKET_SIZE + 1 - DATA_HEADER, PACKET_SIZE + 1, UINT64_C(1), 11, 0);
+    data(&f, unknown, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 11, 0);
+    data(&f, wrong_port, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 11, 0xff);
+    data(&f, a, PACKET_SIZE - DATA_HEADER + 1, PACKET_SIZE, UINT64_C(1), 11, 0);  /* length/size mismatch */
+    data(&f, a, 0, DATA_HEADER - 1, UINT64_C(1), 11, 0);  /* smaller than header */
+    data(&f, a, 0, DATA_HEADER + 1, UINT64_C(1), 11, 0);  /* length ≠ padding */
+    data(&f, a, 0, DATA_HEADER, UINT64_C(1), 11, 0);      /* smaller than configured packet size */
+    data(&f, a, PACKET_SIZE + 1 - DATA_HEADER, PACKET_SIZE + 1, UINT64_C(1), 11, 0); /* larger than configured */
     CHECK(sta->received_count == 1);
     /* TX TSF is not used to gate dispatch. */
-    data(&f, a, 0, DATA_HEADER, UINT64_MAX, 12, 0);
+    data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_MAX, 12, 0);
     CHECK(sta->received_count == 2);
 
     f.mock.mono_ns = MONO_END;
@@ -351,7 +352,7 @@ static void test_one_sta(bool ack_before_start)
     f.mock.mono_ns = MONO_CUTOFF;
     if (ack_before_start) {
         /* Dispatch at cutoff is too late even before the cutoff event. */
-        data(&f, a, 0, DATA_HEADER, UINT64_C(1), 14, 0xff);
+        data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 14, 0xff);
         CHECK(sta->received_count == 3);
     } else {
         timeout(&f, SERVER_TIMER_RX_CUTOFF, SERVER_EVENT_RX_CUTOFF);
@@ -382,9 +383,9 @@ static void test_multiple_sta_complete(void)
     timeout(&f, SERVER_TIMER_START, SERVER_EVENT_START_TIME_REACHED);
     CHECK(server_get_state(&f.server) == SERVER_RUNNING);
     const uint8_t shared_tag = 0x01;
-    data(&f, a, 0, DATA_HEADER, UINT64_C(1), 0, shared_tag);
+    data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 0, shared_tag);
     CHECK(stations[0].received_count == 1 && stations[1].received_count == 0);
-    data(&f, b, 0, DATA_HEADER, UINT64_C(1), 0, shared_tag);
+    data(&f, b, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 0, shared_tag);
     CHECK(stations[0].received_count == 1 && stations[1].received_count == 1);
 
     f.mock.mono_ns = MONO_END;
@@ -425,7 +426,7 @@ static void test_incomplete_results(void)
     CHECK(f.mock.start_broadcast_count == 1);
 
     /* a: data but no ACK(START_TEST), no report. */
-    data(&f, a, 0, DATA_HEADER, UINT64_C(1), 1, 0);
+    data(&f, a, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(1), 1, 0);
     /* b: ACK then report, no data. */
     ack(&f, b, PROTOCOL_START_TEST);
     /* Late register attempt is ignored. */
@@ -434,7 +435,7 @@ static void test_incomplete_results(void)
     CHECK(f.mock.tx_count == at);
     /* c: ACK and one data. */
     ack(&f, c, PROTOCOL_START_TEST);
-    data(&f, c, 1, DATA_HEADER + 1, UINT64_C(2), 7, 0x80);
+    data(&f, c, PACKET_SIZE - DATA_HEADER, PACKET_SIZE, UINT64_C(2), 7, 0x80);
 
     f.mock.mono_ns = MONO_END;
     report(&f, b, 9, 6);

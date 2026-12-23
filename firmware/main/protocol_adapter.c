@@ -251,11 +251,11 @@ static bool ready_for_registration(uint32_t *ipv4, uint64_t *tsf_us)
     if (!wifi_sta_ipv4(ipv4)) {
         return false;
     }
-    uint64_t tsf = 0;
-    if (esp_wifi_get_tsf_time(WIFI_IF_STA, &tsf) != ESP_OK || tsf == 0) {
+    const int64_t tsf = esp_wifi_get_tsf_time(WIFI_IF_STA);
+    if (tsf <= 0) {
         return false;
     }
-    *tsf_us = tsf;
+    *tsf_us = (uint64_t)tsf;
     return true;
 }
 

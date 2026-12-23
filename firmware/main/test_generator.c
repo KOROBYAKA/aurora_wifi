@@ -79,10 +79,11 @@ static bool submit(void *context, const uint8_t *bytes, size_t size)
     /* Sample TSF as close to sendto() as possible; TSF is tracked by the Wi-Fi
      * hardware from AP beacons. Anything between this read and sendto() adds
      * jitter to the measured one-way latency, so keep it minimal. */
-    uint64_t tsf_us = 0;
-    if (esp_wifi_get_tsf_time(WIFI_IF_STA, &tsf_us) != ESP_OK || tsf_us == 0) {
+    const int64_t tsf_raw = esp_wifi_get_tsf_time(WIFI_IF_STA);
+    if (tsf_raw <= 0) {
         return false;
     }
+    const uint64_t tsf_us = (uint64_t)tsf_raw;
     uint8_t *tx_ts = (uint8_t *)(uintptr_t)bytes + 8;
     tx_ts[0] = (uint8_t)(tsf_us >> 56);
     tx_ts[1] = (uint8_t)(tsf_us >> 48);

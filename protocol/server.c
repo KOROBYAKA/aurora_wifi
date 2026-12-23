@@ -153,7 +153,7 @@ static void handle_data(const server_t *server, server_sta_t *sta, const server_
     const protocol_test_data_t *data = &event->rx.message.body.test_data;
     const size_t size = event->rx.payload_size;
     if (size == (size_t)PROTOCOL_TEST_DATA_HEADER_SIZE + data->length &&
-        size <= server->config.packet_size_bytes) {
+        size == server->config.packet_size_bytes) {
         ++sta->received_count;
     }
 }
