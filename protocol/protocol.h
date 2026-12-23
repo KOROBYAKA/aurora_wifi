@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 enum {
-    PROTOCOL_VERSION = 2,
+    PROTOCOL_VERSION = 3, /* Wire timestamps use TSF microseconds. */
     PROTOCOL_SERVER_PORT = 8080,
     PROTOCOL_STA_PORT = 5050,
     PROTOCOL_HEADER_SIZE = 2,
@@ -24,16 +24,21 @@ enum {
 typedef enum {
     PROTOCOL_REG_REQ = 0x01,
     PROTOCOL_ACK = 0x02,
-    PROTOCOL_PTP_SYNC = 0x03,
-    PROTOCOL_PTP_SYNC_DONE = 0x04,
+    /* 0x03 and 0x04 are reserved. */
     PROTOCOL_START_TEST = 0x06,
     PROTOCOL_TEST_DATA = 0x08,
     PROTOCOL_TEST_DONE = 0x09,
     PROTOCOL_REINIT = 0x0C
 } protocol_message_type_t;
 
+/* The association's TSF paired with the same clock used for monotonic deadlines. */
 typedef struct {
-    int64_t start_time_ns;
+    uint64_t tsf_us;
+    uint64_t monotonic_ns;
+} protocol_clock_sample_t;
+
+typedef struct {
+    uint64_t start_tsf_us;
     uint16_t duration_s;
     uint16_t packet_rate_hz;
     uint16_t packet_size_bytes;
@@ -42,7 +47,7 @@ typedef struct {
 typedef struct {
     uint16_t length; /* Zero padding bytes, excluding the fixed header. */
     uint32_t seq_id;
-    int64_t tx_timestamp_ns;
+    uint64_t tx_tsf_us;
     uint8_t sta_tag; /* Measurement metadata, not station identity. */
 } protocol_test_data_t;
 

@@ -1,23 +1,15 @@
 #include "server.h"
 
+#define NS_PER_US UINT64_C(1000)
 #define NS_PER_SECOND UINT64_C(1000000000)
 #define RETRY_INTERVAL_NS (2 * NS_PER_SECOND)
 
-static bool add_ns(uint64_t a, uint64_t b, uint64_t *sum)
+static bool add_u64(uint64_t a, uint64_t b, uint64_t *sum)
 {
     if (b > UINT64_MAX - a) {
         return false;
     }
     *sum = a + b;
-    return true;
-}
-
-static bool add_realtime_ns(int64_t now, uint64_t delay, int64_t *deadline)
-{
-    if (delay > (uint64_t)INT64_MAX || now > INT64_MAX - (int64_t)delay) {
-        return false;
-    }
-    *deadline = now + (int64_t)delay;
     return true;
 }
 
@@ -34,9 +26,9 @@ server_status_t server_init(server_t *server, const server_ops_t *ops,
                             size_t capacity)
 {
     if (!server || !ops || !config || !stations || !ops->send_unicast ||
-        !ops->send_broadcast || !ops->monotonic_now_ns || !ops->realtime_now_ns ||
-        !ops->timer_arm || !ops->timer_cancel || !ops->submit_measurement ||
-        !ops->experiment_finished || config->expected_sta_count == 0 ||
+        !ops->send_broadcast || !ops->monotonic_now_ns || !ops->clock_sample ||
+        !ops->timer_arm || !ops->timer_cancel || !ops->experiment_finished ||
+        config->expected_sta_count == 0 ||
         config->expected_sta_count > capacity || config->start_lead_ns == 0) {
         return SERVER_FATAL;
     }
@@ -95,46 +87,7 @@ static void finish(server_t *server)
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_RETRY);
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_START);
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_RX_CUTOFF);
-    server->ops.timer_cancel(server->ops.context, SERVER_TIMER_PTP_SYNC);
-    server->ptp_sync_timer_active = false;
     server->ops.experiment_finished(server->ops.context, server->stations, server->sta_count);
-}
-
-static void cancel_ptp_sync(server_t *server)
-{
-    server->ptp_sync_timer_active = false;
-    server->ops.timer_cancel(server->ops.context, SERVER_TIMER_PTP_SYNC);
-}
-
-static bool ptp_sync_eligible(const server_sta_t *sta)
-{
-    return sta->registered && sta->start_acked && !sta->has_report;
-}
-
-static server_status_t schedule_ptp_sync(server_t *server, uint64_t from)
-{
-    const uint64_t interval = server->config.ptp_sync_interval_ns;
-    if (server->state != SERVER_RUNNING || interval == 0 ||
-        from >= server->test_end_deadline_ns ||
-        interval >= server->test_end_deadline_ns - from) {
-        cancel_ptp_sync(server);
-        return SERVER_OK;
-    }
-
-    const uint64_t deadline = from + interval;
-    if (arm_timer(server, SERVER_TIMER_PTP_SYNC, deadline) != SERVER_OK) {
-        server->ptp_sync_timer_active = false;
-        return SERVER_FATAL;
-    }
-    server->ptp_sync_deadline_ns = deadline;
-    server->ptp_sync_timer_active = true;
-    return SERVER_OK;
-}
-
-static server_status_t enter_running(server_t *server, uint64_t now)
-{
-    server->state = SERVER_RUNNING;
-    return schedule_ptp_sync(server, now);
 }
 
 static server_status_t schedule_retry(server_t *server)
@@ -166,26 +119,32 @@ static void send_start(server_t *server, server_sta_t *sta, uint64_t now)
 static server_status_t configure_stations(server_t *server)
 {
     const server_config_t *config = &server->config;
-    uint64_t receive_duration;
-    int64_t realtime_now;
-    if (!add_ns(config->duration_s * NS_PER_SECOND, config->rx_grace_ns, &receive_duration) ||
-        !server->ops.realtime_now_ns(server->ops.context, &realtime_now)) {
+    protocol_clock_sample_t sample;
+    if (!server->ops.clock_sample(server->ops.context, &sample)) {
         return SERVER_FATAL;
     }
-    const uint64_t mono_now = server->ops.monotonic_now_ns(server->ops.context);
-    if (!add_realtime_ns(realtime_now, config->start_lead_ns, &server->start_time_ns) ||
-        !add_realtime_ns(server->start_time_ns, receive_duration, &server->rx_cutoff_time_ns) ||
-        !add_ns(mono_now, config->start_lead_ns, &server->start_deadline_ns) ||
-        !add_ns(server->start_deadline_ns, config->duration_s * NS_PER_SECOND,
-                &server->test_end_deadline_ns) ||
-        !add_ns(server->start_deadline_ns, receive_duration, &server->rx_cutoff_deadline_ns)) {
+    const uint64_t now = server->ops.monotonic_now_ns(server->ops.context);
+    uint64_t offset_ns;
+    if (sample.monotonic_ns > now ||
+        !add_u64(now - sample.monotonic_ns, config->start_lead_ns, &offset_ns)) {
+        return SERVER_FATAL;
+    }
+    // Round up on the TSF grid without taking the sample age out of the start lead.
+    const uint64_t offset_us = offset_ns / NS_PER_US + (offset_ns % NS_PER_US != 0);
+    if (offset_us > UINT64_MAX / NS_PER_US ||
+        !add_u64(sample.tsf_us, offset_us, &server->start_tsf_us) ||
+        !add_u64(sample.monotonic_ns, offset_us * NS_PER_US, &server->start_deadline_ns) ||
+        !add_u64(server->start_deadline_ns, config->duration_s * NS_PER_SECOND,
+                 &server->test_end_deadline_ns) ||
+        !add_u64(server->test_end_deadline_ns, config->rx_grace_ns,
+                 &server->rx_cutoff_deadline_ns)) {
         return SERVER_FATAL;
     }
 
     const protocol_message_t message = {
         .type = PROTOCOL_START_TEST,
         .body.start_test = {
-            .start_time_ns = server->start_time_ns,
+            .start_tsf_us = server->start_tsf_us,
             .duration_s = config->duration_s,
             .packet_rate_hz = config->packet_rate_hz,
             .packet_size_bytes = config->packet_size_bytes
@@ -231,35 +190,21 @@ static server_status_t handle_retry(server_t *server)
     return schedule_retry(server);
 }
 
-static void register_station(server_t *server, server_endpoint_t source, server_sta_t *sta)
+static server_status_t register_station(server_t *server, server_endpoint_t source,
+                                        server_sta_t *sta)
 {
-    if (!sta) {
-        if (server->state != SERVER_WAITING_FOR_ALL_STA) {
-            return;
-        }
-        sta = &server->stations[server->sta_count];
-        *sta = (server_sta_t){ .endpoint = source, .registered = true };
-        if (++server->sta_count == server->config.expected_sta_count) {
-            server->state = SERVER_WAITING_FOR_SYNC;
-        }
-    }
-    send_ack(server, sta, PROTOCOL_REG_REQ);
-}
-
-static server_status_t handle_sync(server_t *server, server_sta_t *sta)
-{
-    const bool already_synchronized = sta->synchronized;
-    sta->synchronized = true;
-    send_ack(server, sta, PROTOCOL_PTP_SYNC_DONE);
-    if (already_synchronized || server->state != SERVER_WAITING_FOR_SYNC) {
+    if (sta) {
+        send_ack(server, sta, PROTOCOL_REG_REQ);
         return SERVER_OK;
     }
-    for (size_t i = 0; i < server->sta_count; ++i) {
-        if (!server->stations[i].synchronized) {
-            return SERVER_OK;
-        }
+    if (server->state != SERVER_WAITING_FOR_ALL_STA) {
+        return SERVER_OK;
     }
-    return configure_stations(server);
+    sta = &server->stations[server->sta_count++];
+    *sta = (server_sta_t){ .endpoint = source, .registered = true };
+    send_ack(server, sta, PROTOCOL_REG_REQ);
+    return server->sta_count == server->config.expected_sta_count
+        ? configure_stations(server) : SERVER_OK;
 }
 
 static server_status_t handle_ack(server_t *server, server_sta_t *sta,
@@ -277,33 +222,18 @@ static server_status_t handle_ack(server_t *server, server_sta_t *sta,
         }
     }
     server->ops.timer_cancel(server->ops.context, SERVER_TIMER_RETRY);
-    if (now < server->start_deadline_ns) {
-        server->state = SERVER_ARMED;
-        return SERVER_OK;
-    }
-    return enter_running(server, now);
+    server->state = now < server->start_deadline_ns ? SERVER_ARMED : SERVER_RUNNING;
+    return SERVER_OK;
 }
 
-static void handle_data(server_t *server, const server_sta_t *sta, const server_event_t *event)
+static void handle_data(const server_t *server, server_sta_t *sta, const server_event_t *event)
 {
     const protocol_test_data_t *data = &event->rx.message.body.test_data;
     const size_t size = event->rx.payload_size;
-    const int64_t rx = event->rx.rx_timestamp_ns;
-    if (size != (size_t)PROTOCOL_TEST_DATA_HEADER_SIZE + data->length ||
-        size > server->config.packet_size_bytes ||
-        rx < server->start_time_ns || rx >= server->rx_cutoff_time_ns) {
-        return;
+    if (size == (size_t)PROTOCOL_TEST_DATA_HEADER_SIZE + data->length &&
+        size <= server->config.packet_size_bytes) {
+        ++sta->received_count;
     }
-
-    const server_measurement_t measurement = {
-        .src_ipv4 = sta->endpoint.ipv4,
-        .sta_tag = data->sta_tag,
-        .seq_id = data->seq_id,
-        .tx_timestamp_ns = data->tx_timestamp_ns,
-        .rx_timestamp_ns = rx,
-        .packet_size_bytes = (uint16_t)size
-    };
-    server->ops.submit_measurement(server->ops.context, &measurement);
 }
 
 static void handle_report(server_t *server, server_sta_t *sta, protocol_test_done_t report)
@@ -329,8 +259,7 @@ static server_status_t handle_rx(server_t *server, const server_event_t *event, 
     server_sta_t *sta = find_station(server, source.ipv4);
     const protocol_message_t *message = &event->rx.message;
     if (message->type == PROTOCOL_REG_REQ) {
-        register_station(server, source, sta);
-        return SERVER_OK;
+        return register_station(server, source, sta);
     }
     if (!sta) {
         return SERVER_OK;
@@ -338,8 +267,6 @@ static server_status_t handle_rx(server_t *server, const server_event_t *event, 
 
     const bool receiving = server->state >= SERVER_CONFIGURING && now >= server->start_deadline_ns;
     switch (message->type) {
-    case PROTOCOL_PTP_SYNC_DONE:
-        return handle_sync(server, sta);
     case PROTOCOL_ACK:
         return handle_ack(server, sta, message->body.acked_type, now);
     case PROTOCOL_TEST_DATA:
@@ -353,55 +280,11 @@ static server_status_t handle_rx(server_t *server, const server_event_t *event, 
         }
         break;
     case PROTOCOL_REG_REQ:
-    case PROTOCOL_PTP_SYNC:
     case PROTOCOL_START_TEST:
     case PROTOCOL_REINIT:
         break;
     }
     return SERVER_OK;
-}
-
-static server_status_t handle_ptp_sync_timeout(server_t *server, uint64_t now)
-{
-    if (!server->ptp_sync_timer_active || server->state != SERVER_RUNNING) {
-        return SERVER_OK;
-    }
-    if (now >= server->test_end_deadline_ns) {
-        cancel_ptp_sync(server);
-        return SERVER_OK;
-    }
-    if (now < server->ptp_sync_deadline_ns) {
-        const server_status_t status =
-            arm_timer(server, SERVER_TIMER_PTP_SYNC, server->ptp_sync_deadline_ns);
-        if (status != SERVER_OK) {
-            server->ptp_sync_timer_active = false;
-        }
-        return status;
-    }
-
-    size_t selected = server->sta_count;
-    for (size_t offset = 0; offset < server->sta_count; ++offset) {
-        const size_t index = (server->next_ptp_sync_sta + offset) % server->sta_count;
-        if (ptp_sync_eligible(&server->stations[index])) {
-            selected = index;
-            break;
-        }
-    }
-    if (selected == server->sta_count) {
-        cancel_ptp_sync(server);
-        return SERVER_OK;
-    }
-
-    const protocol_message_t message = { .type = PROTOCOL_PTP_SYNC };
-    uint8_t bytes[PROTOCOL_HEADER_SIZE];
-    const size_t size = protocol_encode(&message, bytes, sizeof(bytes));
-    if (size == 0) {
-        return SERVER_FATAL;
-    }
-    (void)server->ops.send_unicast(server->ops.context,
-                                  server->stations[selected].endpoint, bytes, size);
-    server->next_ptp_sync_sta = (selected + 1) % server->sta_count;
-    return schedule_ptp_sync(server, now);
 }
 
 server_status_t server_handle_event(server_t *server, const server_event_t *event)
@@ -420,14 +303,8 @@ server_status_t server_handle_event(server_t *server, const server_event_t *even
         finish(server);
         return SERVER_OK;
     }
-    if (server->state == SERVER_RUNNING && server->ptp_sync_timer_active &&
-        now >= server->test_end_deadline_ns) {
-        cancel_ptp_sync(server);
-    }
     if (server->state == SERVER_ARMED && now >= server->start_deadline_ns) {
-        if (enter_running(server, now) != SERVER_OK) {
-            return SERVER_FATAL;
-        }
+        server->state = SERVER_RUNNING;
     }
 
     switch (event->type) {
@@ -445,8 +322,6 @@ server_status_t server_handle_event(server_t *server, const server_event_t *even
             return arm_timer(server, SERVER_TIMER_RX_CUTOFF, server->rx_cutoff_deadline_ns);
         }
         break;
-    case SERVER_EVENT_PTP_SYNC:
-        return handle_ptp_sync_timeout(server, now);
     }
     return SERVER_OK;
 }

@@ -15,7 +15,6 @@ typedef enum {
 typedef enum {
     CLIENT_PROTOCOL_IDLE,
     CLIENT_PROTOCOL_REGISTERING,
-    CLIENT_PROTOCOL_SYNCHRONIZING,
     CLIENT_PROTOCOL_READY,
     CLIENT_PROTOCOL_ARMED,
     CLIENT_PROTOCOL_RUNNING,
@@ -34,9 +33,9 @@ typedef struct {
 } client_endpoint_t;
 
 typedef enum {
+    /* The adapter emits this only with IPv4 and usable association TSF. */
     CLIENT_EVENT_NETWORK_READY,
     CLIENT_EVENT_RX_MESSAGE,
-    CLIENT_EVENT_PTP_READY,
     CLIENT_EVENT_RETRY_TIMEOUT,
     CLIENT_EVENT_START_TIME_REACHED,
     CLIENT_EVENT_TEST_TIMEOUT,
@@ -61,7 +60,7 @@ typedef enum {
 } client_configure_result_t;
 
 /*
- * All callbacks except ptp_resync are required. No callback may dispatch events recursively.
+ * All callbacks are required. No callback may dispatch events recursively.
  * Ordinary requests return promptly; true means local acceptance, not completion.
  * Buffers and config pointers are borrowed until return; copy them if needed later.
  */
@@ -70,10 +69,9 @@ typedef struct {
     bool (*network_init)(void *context); /* Followed by NETWORK_READY. */
     bool (*send_control)(void *context, client_endpoint_t server,
                          const uint8_t *bytes, size_t size);
-    bool (*ptp_start)(void *context); /* Followed by PTP_READY. */
-    void (*ptp_resync)(void *context); /* Optional asynchronous resynchronization request. */
     uint64_t (*monotonic_now_ns)(void *context);
-    bool (*synchronized_now_ns)(void *context, int64_t *now_ns);
+    /* Return false if a usable paired sample is unavailable. */
+    bool (*clock_sample)(void *context, protocol_clock_sample_t *sample);
     /* Arm or replace the one-shot timer for this kind. */
     bool (*timer_arm)(void *context, client_timer_t timer, uint64_t deadline_ns);
     void (*timer_cancel)(void *context, client_timer_t timer);
@@ -92,8 +90,6 @@ typedef struct {
 typedef enum {
     CLIENT_IDLE,
     CLIENT_WAIT_REG_ACK,
-    CLIENT_WAIT_PTP_READY,
-    CLIENT_WAIT_PTP_ACK,
     CLIENT_READY,
     CLIENT_ARMED,
     CLIENT_RUNNING,

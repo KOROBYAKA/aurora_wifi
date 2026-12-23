@@ -5,9 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define NS_PER_US UINT64_C(1000)
 #define SECOND UINT64_C(1000000000)
 #define MONO_BASE (UINT64_C(100) * SECOND)
-#define SYNC_BASE INT64_C(1700000000000000000)
+#define TSF_BASE UINT64_C(1700000000000000)
 #define RETRY_PERIOD (2 * SECOND)
 #define START_DEADLINE (MONO_BASE + 5 * SECOND)
 #define END_DEADLINE (START_DEADLINE + 3 * SECOND)
@@ -18,14 +19,13 @@ static const client_endpoint_t wrong_sources[] = {
     { UINT32_C(0xc0000202), 8080 },
     { UINT32_C(0xc0000201), 5050 },
 };
-static const protocol_start_test_t config = { SYNC_BASE + 5000000000LL, 3, 1000, 256 };
-static const uint8_t reg_req[] = { 2, 0x01 };
-static const uint8_t ptp_sync_done[] = { 2, 0x04 };
-static const uint8_t ack_start[] = { 2, 0x02, 0x06 };
+static const protocol_start_test_t config = { TSF_BASE + UINT64_C(5000000), 3, 1000, 256 };
+static const uint8_t reg_req[] = { 3, 0x01 };
+static const uint8_t ack_start[] = { 3, 0x02, 0x06 };
 static const uint8_t test_done[] = {
-    2, 0x09, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 1, 0xff
+    3, 0x09, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 1, 0xff
 };
-static const uint8_t zero_done[] = { 2, 0x09, 0, 0, 0, 0, 0, 0, 0, 0,
+static const uint8_t zero_done[] = { 3, 0x09, 0, 0, 0, 0, 0, 0, 0, 0,
                                      0, 0, 0, 0, 0, 0, 0, 0 };
 
 static const char *test_name;
@@ -41,11 +41,11 @@ static void fail_at(int line, const char *message)
 #define CHECK(expr) do { if (!(expr)) fail_at(__LINE__, #expr); } while (0)
 
 typedef enum {
-    NETWORK, TX, PTP, RESYNC, ARM, CANCEL, CONFIGURE, START, STOP, RESET
+    NETWORK, TX, ARM, CANCEL, CONFIGURE, START, STOP, RESET
 } call_kind_t;
 
 static const char *const call_names[] = {
-    "network_init", "send_control", "ptp_start", "ptp_resync", "timer_arm",
+    "network_init", "send_control", "timer_arm",
     "timer_cancel", "generator_configure", "generator_start", "generator_stop",
     "reset_services"
 };
@@ -71,12 +71,12 @@ typedef struct {
 
 typedef struct {
     uint64_t mono_ns;
-    int64_t sync_ns;
-    bool sync_available;
+    uint64_t tsf_us;
+    uint64_t sample_age_ns;
+    bool sample_available;
+    size_t sample_count;
     bool network_ok;
     bool send_ok;
-    bool ptp_ok;
-    unsigned ptp_resync_count;
     bool start_ok;
     bool stop_ok;
     bool reset_ok;
@@ -122,39 +122,26 @@ static bool send_control(void *context, client_endpoint_t to,
     return m->send_ok;
 }
 
-static bool ptp_start(void *context)
-{
-    mock_t *m = context;
-    record(m, PTP);
-    return m->ptp_ok;
-}
-
-static void ptp_resync(void *context)
-{
-    mock_t *m = context;
-    ++m->ptp_resync_count;
-    record(m, RESYNC);
-}
-
 static uint64_t monotonic_now(void *context)
 {
     return ((mock_t *)context)->mono_ns;
 }
 
-static bool synchronized_now(void *context, int64_t *now)
+static bool clock_sample(void *context, protocol_clock_sample_t *sample)
 {
     mock_t *m = context;
-    if (!m->sync_available) {
+    ++m->sample_count;
+    if (!m->sample_available) {
         return false;
     }
-    *now = m->sync_ns;
+    *sample = (protocol_clock_sample_t){ m->tsf_us, m->mono_ns - m->sample_age_ns };
     return true;
 }
 
 static void advance_clocks(mock_t *m, uint64_t elapsed)
 {
     m->mono_ns += elapsed;
-    m->sync_ns += (int64_t)elapsed;
+    m->tsf_us += elapsed / NS_PER_US;
 }
 
 static bool timer_arm(void *context, client_timer_t kind, uint64_t deadline)
@@ -284,7 +271,7 @@ static void expect_arm(const fixture_t *f, size_t at, client_timer_t kind,
 static void expect_config(const protocol_start_test_t *actual,
                           const protocol_start_test_t *expected)
 {
-    CHECK(actual->start_time_ns == expected->start_time_ns);
+    CHECK(actual->start_tsf_us == expected->start_tsf_us);
     CHECK(actual->duration_s == expected->duration_s);
     CHECK(actual->packet_rate_hz == expected->packet_rate_hz);
     CHECK(actual->packet_size_bytes == expected->packet_size_bytes);
@@ -316,20 +303,18 @@ static void expect_status(fixture_t *f, client_status_t actual, client_status_t 
     }
 }
 
-static void boot_with_resync(fixture_t *f, bool network_ok, bool enable_ptp_resync)
+static void boot(fixture_t *f, bool network_ok)
 {
     *f = (fixture_t){ .mock = {
-        .mono_ns = MONO_BASE, .sync_ns = SYNC_BASE, .sync_available = true,
-        .network_ok = network_ok, .send_ok = true, .ptp_ok = true, .start_ok = true,
+        .mono_ns = MONO_BASE, .tsf_us = TSF_BASE, .sample_available = true,
+        .network_ok = network_ok, .send_ok = true, .start_ok = true,
         .stop_ok = true, .reset_ok = true, .configure_result = CLIENT_CONFIGURED,
         .max_packet_size = 1500,
     } };
     const client_ops_t ops = {
         .context = &f->mock, .network_init = network_init, .send_control = send_control,
-        .ptp_start = ptp_start,
-        .ptp_resync = enable_ptp_resync ? ptp_resync : NULL,
         .monotonic_now_ns = monotonic_now,
-        .synchronized_now_ns = synchronized_now, .timer_arm = timer_arm,
+        .clock_sample = clock_sample, .timer_arm = timer_arm,
         .timer_cancel = timer_cancel, .generator_configure = generator_configure,
         .generator_start = generator_start, .generator_stop = generator_stop,
         .reset_services = reset_services,
@@ -340,11 +325,6 @@ static void boot_with_resync(fixture_t *f, bool network_ok, bool enable_ptp_resy
     if (network_ok) {
         STATE(f, CLIENT_PROTOCOL_IDLE);
     }
-}
-
-static void boot(fixture_t *f, bool network_ok)
-{
-    boot_with_resync(f, network_ok, true);
 }
 
 static void dispatch(fixture_t *f, client_event_t event, client_status_t expected, int line)
@@ -375,7 +355,6 @@ static protocol_message_t start_message(protocol_start_test_t cfg)
     return (protocol_message_t){ .type = PROTOCOL_START_TEST, .body.start_test = cfg };
 }
 
-static const protocol_message_t ptp_sync = { .type = PROTOCOL_PTP_SYNC };
 static const protocol_message_t reinit = { .type = PROTOCOL_REINIT };
 
 #define RX_FROM(f, from, message) rx((f), (from), (message), CLIENT_OK, __LINE__)
@@ -389,7 +368,7 @@ static void at_time(fixture_t *f, uint64_t now, client_event_type_t type,
                     client_status_t expected, int line)
 {
     CHECK(now >= f->mock.mono_ns);
-    f->mock.mono_ns = now;
+    advance_clocks(&f->mock, now - f->mock.mono_ns);
     dispatch(f, (client_event_t){ .type = type }, expected, line);
 }
 
@@ -410,21 +389,6 @@ static void register_client(fixture_t *f)
     STATE(f, CLIENT_PROTOCOL_REGISTERING);
     at = f->mock.count;
     RX(f, ack(PROTOCOL_REG_REQ));
-    CALLS(f, at, CANCEL, PTP);
-    check_retry_cancel(f, at);
-    STATE(f, CLIENT_PROTOCOL_SYNCHRONIZING);
-}
-
-static void finish_sync(fixture_t *f)
-{
-    size_t at = f->mock.count;
-    EVENT(f, CLIENT_EVENT_PTP_READY);
-    CALLS(f, at, TX, ARM);
-    TX_IS(f, at, ptp_sync_done);
-    ARM_IS(f, at + 1, CLIENT_TIMER_RETRY, f->mock.mono_ns + RETRY_PERIOD);
-    STATE(f, CLIENT_PROTOCOL_SYNCHRONIZING);
-    at = f->mock.count;
-    RX(f, ack(PROTOCOL_PTP_SYNC_DONE));
     CALLS(f, at, CANCEL);
     check_retry_cancel(f, at);
     STATE(f, CLIENT_PROTOCOL_READY);
@@ -434,7 +398,6 @@ static void ready(fixture_t *f)
 {
     boot(f, true);
     register_client(f);
-    finish_sync(f);
 }
 
 static void arm_test(fixture_t *f, protocol_start_test_t cfg, uint64_t start,
@@ -504,10 +467,10 @@ static void normal_lifecycle(void)
     ARM_IS(&f, at, CLIENT_TIMER_END, END_DEADLINE);
     STATE(&f, CLIENT_PROTOCOL_ARMED);
 
-    /* A PTP correction after arming cannot move the monotonic window. */
-    f.mock.sync_ns -= INT64_C(20000000000);
+    /* A changed or unavailable TSF cannot move the armed monotonic window. */
+    f.mock.tsf_us -= UINT64_C(20000000);
     start_generator(&f, START_DEADLINE + 1);
-    f.mock.sync_available = false;
+    f.mock.sample_available = false;
     duplicate_start(&f);
     STATE(&f, CLIENT_PROTOCOL_RUNNING);
     at = f.mock.count;
@@ -543,101 +506,6 @@ static void normal_lifecycle(void)
     STATE(&f, CLIENT_PROTOCOL_READY);
 }
 
-static void ptp_resync_dispatch(void)
-{
-    fixture_t f;
-    boot(&f, true);
-    size_t at = f.mock.count;
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_IDLE);
-
-    EVENT(&f, CLIENT_EVENT_NETWORK_READY);
-    at = f.mock.count;
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_REGISTERING);
-
-    RX(&f, ack(PROTOCOL_REG_REQ));
-    at = f.mock.count;
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_SYNCHRONIZING);
-
-    EVENT(&f, CLIENT_EVENT_PTP_READY);
-    at = f.mock.count;
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_SYNCHRONIZING);
-
-    RX(&f, ack(PROTOCOL_PTP_SYNC_DONE));
-    at = f.mock.count;
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_READY);
-
-    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
-    at = f.mock.count;
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_ARMED);
-    start_generator(&f, START_DEADLINE);
-
-    for (size_t i = 0; i < ARRAY_SIZE(wrong_sources); ++i) {
-        at = f.mock.count;
-        RX_FROM(&f, wrong_sources[i], ptp_sync);
-        NO_CALLS(&f, at);
-        CHECK(f.mock.ptp_resync_count == 0);
-    }
-
-    const uint64_t original_start = f.client.lifecycle.start_deadline_ns;
-    const uint64_t original_end = f.client.lifecycle.end_deadline_ns;
-    const protocol_start_test_t original_config = f.client.lifecycle.config;
-    at = f.mock.count;
-    for (unsigned i = 0; i < 3; ++i) {
-        RX(&f, ptp_sync);
-        CHECK(f.mock.ptp_resync_count == i + 1);
-    }
-    CALLS(&f, at, RESYNC, RESYNC, RESYNC);
-    STATE(&f, CLIENT_PROTOCOL_RUNNING);
-    CHECK(f.client.lifecycle.test_accepted);
-    CHECK(f.client.lifecycle.generator_started);
-    CHECK(f.client.lifecycle.start_deadline_ns == original_start);
-    CHECK(f.client.lifecycle.end_deadline_ns == original_end);
-    expect_config(&f.client.lifecycle.config, &original_config);
-
-    f.mock.mono_ns = END_DEADLINE;
-    at = f.mock.count;
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    CHECK(f.mock.ptp_resync_count == 3);
-    STATE(&f, CLIENT_PROTOCOL_RUNNING);
-
-    end_test(&f, CLIENT_EVENT_TEST_TIMEOUT, END_DEADLINE);
-    at = f.mock.count;
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_FINISHED);
-    DONE(&f, 513, 511, CLIENT_OK);
-    at = f.mock.count;
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_FINISHED);
-    CHECK(f.mock.ptp_resync_count == 3);
-
-    boot_with_resync(&f, true, false);
-    register_client(&f);
-    finish_sync(&f);
-    arm_test(&f, config, START_DEADLINE, END_DEADLINE);
-    start_generator(&f, START_DEADLINE);
-    at = f.mock.count;
-    RX(&f, ptp_sync);
-    RX(&f, ptp_sync);
-    NO_CALLS(&f, at);
-    STATE(&f, CLIENT_PROTOCOL_RUNNING);
-    CHECK(f.mock.ptp_resync_count == 0);
-}
-
 static void reliable_exchanges(void)
 {
     static const struct {
@@ -649,9 +517,7 @@ static void reliable_exchanges(void)
         client_protocol_state_t after_ack;
     } cases[] = {
         { "REG_REQ", PROTOCOL_REG_REQ, reg_req, sizeof(reg_req),
-          CLIENT_PROTOCOL_REGISTERING, CLIENT_PROTOCOL_SYNCHRONIZING },
-        { "PTP_SYNC_DONE", PROTOCOL_PTP_SYNC_DONE, ptp_sync_done, sizeof(ptp_sync_done),
-          CLIENT_PROTOCOL_SYNCHRONIZING, CLIENT_PROTOCOL_READY },
+          CLIENT_PROTOCOL_REGISTERING, CLIENT_PROTOCOL_READY },
         { "TEST_DONE", PROTOCOL_TEST_DONE, test_done, sizeof(test_done),
           CLIENT_PROTOCOL_FINISHED, CLIENT_PROTOCOL_READY },
     };
@@ -663,7 +529,6 @@ static void reliable_exchanges(void)
             register_client(&f);
         }
         if (cases[i].type == PROTOCOL_TEST_DONE) {
-            finish_sync(&f);
             arm_test(&f, config, START_DEADLINE, END_DEADLINE);
             start_generator(&f, START_DEADLINE);
             end_test(&f, CLIENT_EVENT_TEST_TIMEOUT, END_DEADLINE);
@@ -673,10 +538,8 @@ static void reliable_exchanges(void)
         f.mock.send_ok = false;
         switch (cases[i].type) {
         case PROTOCOL_REG_REQ: EVENT(&f, CLIENT_EVENT_NETWORK_READY); break;
-        case PROTOCOL_PTP_SYNC_DONE: EVENT(&f, CLIENT_EVENT_PTP_READY); break;
         case PROTOCOL_TEST_DONE: DONE(&f, 513, 511, CLIENT_OK); break;
         case PROTOCOL_ACK:
-        case PROTOCOL_PTP_SYNC:
         case PROTOCOL_START_TEST:
         case PROTOCOL_TEST_DATA:
         case PROTOCOL_REINIT:
@@ -721,11 +584,7 @@ static void reliable_exchanges(void)
         }
         at = f.mock.count;
         RX(&f, ack(cases[i].type));
-        if (cases[i].type == PROTOCOL_REG_REQ) {
-            CALLS(&f, at, CANCEL, PTP);
-        } else {
-            CALLS(&f, at, CANCEL);
-        }
+        CALLS(&f, at, CANCEL);
         check_retry_cancel(&f, at);
         STATE(&f, cases[i].after_ack);
         at = f.mock.count;
@@ -740,7 +599,6 @@ static void rejects_invalid_and_out_of_state(void)
     fixture_t f;
     boot(&f, true);
     size_t at = f.mock.count;
-    EVENT(&f, CLIENT_EVENT_PTP_READY);
     RX(&f, start_message(config));
     DONE(&f, 0, 0, CLIENT_OK);
     NO_CALLS(&f, at);
@@ -749,19 +607,10 @@ static void rejects_invalid_and_out_of_state(void)
     EVENT(&f, CLIENT_EVENT_NETWORK_READY);
     at = f.mock.count;
     EVENT(&f, CLIENT_EVENT_NETWORK_READY);
-    EVENT(&f, CLIENT_EVENT_PTP_READY);
     RX(&f, start_message(config));
     NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_REGISTERING);
     RX(&f, ack(PROTOCOL_REG_REQ));
-    at = f.mock.count;
-    RX(&f, start_message(config));
-    NO_CALLS(&f, at);
-    EVENT(&f, CLIENT_EVENT_PTP_READY);
-    at = f.mock.count;
-    RX(&f, start_message(config));
-    NO_CALLS(&f, at);
-    RX(&f, ack(PROTOCOL_PTP_SYNC_DONE));
     STATE(&f, CLIENT_PROTOCOL_READY);
 
     at = f.mock.count;
@@ -774,22 +623,22 @@ static void rejects_invalid_and_out_of_state(void)
     NO_CALLS(&f, at);
 
     const protocol_start_test_t invalid[] = {
-        { config.start_time_ns, 0, 1000, 256 },
-        { config.start_time_ns, 3, 0, 256 },
-        { config.start_time_ns, 3, 1000, 16 },
-        { config.start_time_ns, 3, 1000, 65508 },
-        { SYNC_BASE, 3, 1000, 256 },
-        { SYNC_BASE - 1, 3, 1000, 256 },
+        { config.start_tsf_us, 0, 1000, 256 },
+        { config.start_tsf_us, 3, 0, 256 },
+        { config.start_tsf_us, 3, 1000, 16 },
+        { config.start_tsf_us, 3, 1000, 65508 },
+        { TSF_BASE, 3, 1000, 256 },
+        { TSF_BASE - 1, 3, 1000, 256 },
     };
     for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i) {
         RX(&f, start_message(invalid[i]));
         NO_CALLS(&f, at);
         STATE(&f, CLIENT_PROTOCOL_READY);
     }
-    f.mock.sync_available = false;
+    f.mock.sample_available = false;
     RX(&f, start_message(config));
     NO_CALLS(&f, at);
-    f.mock.sync_available = true;
+    f.mock.sample_available = true;
 
     protocol_start_test_t unsupported = config;
     unsupported.packet_size_bytes = 1501;
@@ -804,10 +653,10 @@ static void rejects_invalid_and_out_of_state(void)
     f.mock.send_ok = true;
     duplicate_start(&f);
     const protocol_start_test_t different[] = {
-        { config.start_time_ns + 1, 3, 1000, 256 },
-        { config.start_time_ns, 4, 1000, 256 },
-        { config.start_time_ns, 3, 1001, 256 },
-        { config.start_time_ns, 3, 1000, 257 },
+        { config.start_tsf_us + 1, 3, 1000, 256 },
+        { config.start_tsf_us, 4, 1000, 256 },
+        { config.start_tsf_us, 3, 1001, 256 },
+        { config.start_tsf_us, 3, 1000, 257 },
     };
     at = f.mock.count;
     for (size_t i = 0; i < ARRAY_SIZE(different); ++i) {
@@ -823,10 +672,69 @@ static void rejects_invalid_and_out_of_state(void)
 
     at = f.mock.count;
     protocol_start_test_t new_future = config;
-    new_future.start_time_ns = SYNC_BASE + INT64_C(20000000000);
+    new_future.start_tsf_us = TSF_BASE + UINT64_C(20000000);
     RX(&f, start_message(new_future));
     NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
+}
+
+static void checks_actual_monotonic_time(void)
+{
+    fixture_t f;
+    ready(&f);
+    protocol_start_test_t near_start = config;
+    near_start.start_tsf_us = TSF_BASE + 1;
+    const size_t at = f.mock.count;
+
+    scenario = "mapped start is already stale";
+    f.mock.sample_age_ns = NS_PER_US + 1;
+    RX(&f, start_message(near_start));
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_READY);
+
+    scenario = "mapped start is due now";
+    f.mock.sample_age_ns = NS_PER_US;
+    RX(&f, start_message(near_start));
+    NO_CALLS(&f, at);
+    STATE(&f, CLIENT_PROTOCOL_READY);
+
+    scenario = "mapped start is one nanosecond in the future";
+    f.mock.sample_age_ns = NS_PER_US - 1;
+    arm_test(&f, near_start, MONO_BASE + 1, MONO_BASE + 1 + 3 * SECOND);
+}
+
+static void common_start(void)
+{
+    const struct {
+        uint64_t elapsed_us;
+        uint64_t monotonic_offset_ns;
+        uint64_t sample_age_ns;
+    } clocks[] = {
+        { 1234, 17 * SECOND, 700 },
+        { 3456789, 41 * SECOND + 15, 4321 },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(clocks); ++i) {
+        fixture_t f;
+        ready(&f);
+        CHECK(f.mock.sample_count == 0);
+        const uint64_t offset = clocks[i].monotonic_offset_ns;
+        f.mock.tsf_us = TSF_BASE + clocks[i].elapsed_us;
+        f.mock.sample_age_ns = clocks[i].sample_age_ns;
+        f.mock.mono_ns = MONO_BASE + offset + clocks[i].elapsed_us * NS_PER_US +
+            f.mock.sample_age_ns;
+
+        /* Same TSF start despite different sample times and local clock epochs. */
+        arm_test(&f, config, START_DEADLINE + offset, END_DEADLINE + offset);
+        CHECK(f.mock.sample_count == 1);
+        f.mock.sample_available = false;
+        duplicate_start(&f);
+        CHECK(f.mock.sample_count == 1);
+
+        size_t at = f.mock.count;
+        AT(&f, START_DEADLINE + offset, CLIENT_EVENT_START_TIME_REACHED);
+        CALLS(&f, at, START);
+        CHECK(f.mock.calls[at].data.generator.end_deadline == END_DEADLINE + offset);
+    }
 }
 
 static void rejects_deadline_overflow(void)
@@ -844,10 +752,10 @@ static void rejects_deadline_overflow(void)
     RX(&f, start_message(config));
     NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
-    scenario = "overflow across signed clock range";
-    f.mock.sync_ns = INT64_MIN;
+    scenario = "microsecond-to-nanosecond conversion overflow";
+    f.mock.mono_ns = MONO_BASE;
     protocol_start_test_t far_future = config;
-    far_future.start_time_ns = INT64_MAX;
+    far_future.start_tsf_us = TSF_BASE + UINT64_MAX / NS_PER_US + 1;
     RX(&f, start_message(far_future));
     NO_CALLS(&f, at);
     STATE(&f, CLIENT_PROTOCOL_READY);
@@ -909,8 +817,7 @@ static void source_validation(void)
         STATE(&f, CLIENT_PROTOCOL_REGISTERING);
     }
     RX(&f, ack(PROTOCOL_REG_REQ));
-    CALLS(&f, at, CANCEL, PTP);
-    finish_sync(&f);
+    CALLS(&f, at, CANCEL);
     at = f.mock.count;
     for (size_t i = 0; i < ARRAY_SIZE(wrong_sources); ++i) {
         scenario = i == 0 ? "new START_TEST: wrong IP" : "new START_TEST: wrong port";
@@ -972,10 +879,9 @@ static void reinit_clears_lifecycle(void)
         }
 
         register_client(&f);
-        finish_sync(&f);
         protocol_start_test_t new_config = config;
         new_config.packet_size_bytes = 512;
-        new_config.start_time_ns = f.mock.sync_ns + INT64_C(6000000000);
+        new_config.start_tsf_us = f.mock.tsf_us + UINT64_C(6000000);
         uint64_t start = f.mock.mono_ns + 6 * SECOND;
         arm_test(&f, new_config, start, start + 3 * SECOND);
     }
@@ -987,18 +893,9 @@ static void local_failures(void)
     scenario = "network initialization";
     boot(&f, false);
 
-    scenario = "PTP request";
-    boot(&f, true);
-    EVENT(&f, CLIENT_EVENT_NETWORK_READY);
-    f.mock.ptp_ok = false;
-    size_t at = f.mock.count;
-    RX_FATAL(&f, ack(PROTOCOL_REG_REQ));
-    CALLS(&f, at, CANCEL, PTP);
-    check_retry_cancel(&f, at);
-
     scenario = "initial retry timer arm";
     boot(&f, true);
-    at = f.mock.count;
+    size_t at = f.mock.count;
     f.mock.fail_arm_in = 1;
     EVENT_RESULT(&f, CLIENT_EVENT_NETWORK_READY, CLIENT_FATAL);
     CALLS(&f, at, TX, ARM);
@@ -1094,9 +991,10 @@ int main(void)
         void (*run)(void);
     } tests[] = {
         { "normal lifecycle", normal_lifecycle },
-        { "PTP resync dispatch", ptp_resync_dispatch },
         { "reliable exchanges", reliable_exchanges },
         { "invalid and out-of-state events", rejects_invalid_and_out_of_state },
+        { "actual monotonic deadline check", checks_actual_monotonic_time },
+        { "common TSF start", common_start },
         { "deadline arithmetic", rejects_deadline_overflow },
         { "elapsed window", elapsed_window_both_orders },
         { "invalid final counters", invalid_final_counters },

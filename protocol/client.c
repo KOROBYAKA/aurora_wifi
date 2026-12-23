@@ -1,5 +1,6 @@
 #include "client.h"
 
+#define NS_PER_US UINT64_C(1000)
 #define NS_PER_SECOND UINT64_C(1000000000)
 #define RETRY_INTERVAL_NS (2 * NS_PER_SECOND)
 
@@ -22,7 +23,7 @@ client_status_t client_init(client_t *client, const client_ops_t *ops,
                             uint32_t server_ipv4)
 {
     if (!client || !ops || !ops->network_init || !ops->send_control ||
-        !ops->ptp_start || !ops->monotonic_now_ns || !ops->synchronized_now_ns ||
+        !ops->monotonic_now_ns || !ops->clock_sample ||
         !ops->timer_arm || !ops->timer_cancel || !ops->generator_configure ||
         !ops->generator_start || !ops->generator_stop || !ops->reset_services) {
         return CLIENT_FATAL;
@@ -71,7 +72,6 @@ static bool awaiting_ack(const client_lifecycle_t *life)
 {
     return life->pending.valid &&
         ((life->state == CLIENT_WAIT_REG_ACK && life->pending.type == PROTOCOL_REG_REQ) ||
-         (life->state == CLIENT_WAIT_PTP_ACK && life->pending.type == PROTOCOL_PTP_SYNC_DONE) ||
          (life->state == CLIENT_WAIT_TEST_DONE_ACK && life->pending.type == PROTOCOL_TEST_DONE));
 }
 
@@ -84,14 +84,7 @@ static client_status_t handle_ack(client_t *client, protocol_message_type_t acke
 
     life->pending.valid = false;
     client->ops.timer_cancel(client->ops.context, CLIENT_TIMER_RETRY);
-    if (life->state == CLIENT_WAIT_REG_ACK) {
-        if (!client->ops.ptp_start(client->ops.context)) {
-            return CLIENT_FATAL;
-        }
-        life->state = CLIENT_WAIT_PTP_READY;
-    } else {
-        life->state = CLIENT_READY;
-    }
+    life->state = CLIENT_READY;
     return CLIENT_OK;
 }
 
@@ -115,7 +108,7 @@ static client_status_t handle_retry(client_t *client)
 
 static bool same_config(const protocol_start_test_t *a, const protocol_start_test_t *b)
 {
-    return a->start_time_ns == b->start_time_ns && a->duration_s == b->duration_s &&
+    return a->start_tsf_us == b->start_tsf_us && a->duration_s == b->duration_s &&
         a->packet_rate_hz == b->packet_rate_hz && a->packet_size_bytes == b->packet_size_bytes;
 }
 
@@ -143,18 +136,18 @@ static client_status_t handle_start_test(client_t *client, const protocol_start_
         return CLIENT_OK;
     }
 
-    int64_t synchronized_now;
-    if (!client->ops.synchronized_now_ns(client->ops.context, &synchronized_now) ||
-        config->start_time_ns <= synchronized_now) {
+    protocol_clock_sample_t sample;
+    if (!client->ops.clock_sample(client->ops.context, &sample) ||
+        config->start_tsf_us <= sample.tsf_us) {
         return CLIENT_OK;
     }
+    const uint64_t delay_us = config->start_tsf_us - sample.tsf_us;
     const uint64_t now = client->ops.monotonic_now_ns(client->ops.context);
-    /* After the signed comparison, the positive difference fits in uint64_t. */
-    const uint64_t delay = (uint64_t)config->start_time_ns - (uint64_t)synchronized_now;
     uint64_t start;
     uint64_t end;
-    if (!add_ns(now, delay, &start) ||
-        !add_ns(start, config->duration_s * NS_PER_SECOND, &end)) {
+    if (sample.monotonic_ns > now || delay_us > UINT64_MAX / NS_PER_US ||
+        !add_ns(sample.monotonic_ns, delay_us * NS_PER_US, &start) ||
+        !add_ns(start, config->duration_s * NS_PER_SECOND, &end) || now >= start) {
         return CLIENT_OK;
     }
 
@@ -163,7 +156,9 @@ static client_status_t handle_start_test(client_t *client, const protocol_start_
     if (result == CLIENT_CONFIG_UNSUPPORTED) {
         return CLIENT_OK;
     }
+    /* Once prepared, a missed start requires adapter cleanup. */
     if (result != CLIENT_CONFIGURED ||
+        client->ops.monotonic_now_ns(client->ops.context) >= start ||
         arm_timer(client, CLIENT_TIMER_START, start) != CLIENT_OK ||
         arm_timer(client, CLIENT_TIMER_END, end) != CLIENT_OK ||
         client->ops.monotonic_now_ns(client->ops.context) >= start) {
@@ -197,18 +192,6 @@ static client_status_t handle_rx(client_t *client, const client_event_t *event)
     case PROTOCOL_START_TEST:
         return handle_start_test(client, &message->body.start_test);
     case PROTOCOL_REG_REQ:
-        break;
-    case PROTOCOL_PTP_SYNC:
-        if (client->lifecycle.state == CLIENT_RUNNING &&
-            client->ops.ptp_resync) {
-            const uint64_t now = client->ops.monotonic_now_ns(client->ops.context);
-            if (now >= client->lifecycle.start_deadline_ns &&
-                now < client->lifecycle.end_deadline_ns) {
-                client->ops.ptp_resync(client->ops.context);
-            }
-        }
-        break;
-    case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_TEST_DATA:
     case PROTOCOL_TEST_DONE:
         break;
@@ -280,12 +263,6 @@ client_status_t client_handle_event(client_t *client, const client_event_t *even
         break;
     case CLIENT_EVENT_RX_MESSAGE:
         return handle_rx(client, event);
-    case CLIENT_EVENT_PTP_READY:
-        if (client->lifecycle.state == CLIENT_WAIT_PTP_READY) {
-            const protocol_message_t message = { .type = PROTOCOL_PTP_SYNC_DONE };
-            return send_reliable(client, CLIENT_WAIT_PTP_ACK, &message);
-        }
-        break;
     case CLIENT_EVENT_RETRY_TIMEOUT:
         return handle_retry(client);
     case CLIENT_EVENT_START_TIME_REACHED:
@@ -305,9 +282,6 @@ client_protocol_state_t client_get_protocol_state(const client_t *client)
         return CLIENT_PROTOCOL_IDLE;
     case CLIENT_WAIT_REG_ACK:
         return CLIENT_PROTOCOL_REGISTERING;
-    case CLIENT_WAIT_PTP_READY:
-    case CLIENT_WAIT_PTP_ACK:
-        return CLIENT_PROTOCOL_SYNCHRONIZING;
     case CLIENT_READY:
         return CLIENT_PROTOCOL_READY;
     case CLIENT_ARMED:

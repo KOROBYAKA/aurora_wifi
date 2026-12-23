@@ -17,15 +17,13 @@ static void check_fields(const protocol_message_t *actual,
     CHECK(actual->type == expected->type);
     switch (expected->type) {
     case PROTOCOL_REG_REQ:
-    case PROTOCOL_PTP_SYNC:
-    case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_REINIT:
         break;
     case PROTOCOL_ACK:
         CHECK(actual->body.acked_type == expected->body.acked_type);
         break;
     case PROTOCOL_START_TEST:
-        CHECK(actual->body.start_test.start_time_ns == expected->body.start_test.start_time_ns);
+        CHECK(actual->body.start_test.start_tsf_us == expected->body.start_test.start_tsf_us);
         CHECK(actual->body.start_test.duration_s == expected->body.start_test.duration_s);
         CHECK(actual->body.start_test.packet_rate_hz == expected->body.start_test.packet_rate_hz);
         CHECK(actual->body.start_test.packet_size_bytes == expected->body.start_test.packet_size_bytes);
@@ -33,7 +31,7 @@ static void check_fields(const protocol_message_t *actual,
     case PROTOCOL_TEST_DATA:
         CHECK(actual->body.test_data.length == expected->body.test_data.length);
         CHECK(actual->body.test_data.seq_id == expected->body.test_data.seq_id);
-        CHECK(actual->body.test_data.tx_timestamp_ns == expected->body.test_data.tx_timestamp_ns);
+        CHECK(actual->body.test_data.tx_tsf_us == expected->body.test_data.tx_tsf_us);
         CHECK(actual->body.test_data.sta_tag == expected->body.test_data.sta_tag);
         break;
     case PROTOCOL_TEST_DONE:
@@ -82,7 +80,7 @@ static void check_golden(const protocol_message_t *message, const uint8_t *wire,
     check_decode_rejected(buffer, length + 1);
 
     memcpy(buffer, wire, length);
-    const uint8_t bad_versions[] = { 0, 1, 3, 0xff };
+    const uint8_t bad_versions[] = { 0, 1, 2, 0xff };
     for (size_t i = 0; i < sizeof(bad_versions); ++i) {
         buffer[0] = bad_versions[i];
         check_decode_rejected(buffer, length);
@@ -90,26 +88,26 @@ static void check_golden(const protocol_message_t *message, const uint8_t *wire,
 }
 
 static const uint8_t start_wire[] = {
-    0x02, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0x03, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
     0x01, 0x23, 0x04, 0x56, 0x07, 0x89
 };
 static const protocol_message_t start_message = {
     .type = PROTOCOL_START_TEST,
-    .body.start_test = { INT64_C(0x0102030405060708), 0x0123, 0x0456, 0x0789 }
+    .body.start_test = { UINT64_C(0x0102030405060708), 0x0123, 0x0456, 0x0789 }
 };
 
 static const uint8_t data_wire[] = {
-    0x02, 0x08, 0x00, 0x03, 0x89, 0xab, 0xcd, 0xef,
+    0x03, 0x08, 0x00, 0x03, 0x89, 0xab, 0xcd, 0xef,
     0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9, 0xf8, 0xf8,
     0x01, 0x00, 0x00, 0x00
 };
 static const protocol_message_t data_message = {
     .type = PROTOCOL_TEST_DATA,
-    .body.test_data = { 3, UINT32_C(0x89abcdef), -INT64_C(0x0102030405060708), 0x01 }
+    .body.test_data = { 3, UINT32_C(0x89abcdef), UINT64_C(0xfefdfcfbfaf9f8f8), 0x01 }
 };
 
 static const uint8_t done_wire[] = {
-    0x02, 0x09, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+    0x03, 0x09, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
     0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef
 };
 static const protocol_message_t done_message = {
@@ -119,16 +117,10 @@ static const protocol_message_t done_message = {
 
 static void test_golden(void)
 {
-    const uint8_t reg_wire[] = { 0x02, 0x01 };
-    const uint8_t ptp_sync_wire[] = { 0x02, 0x03 };
-    const uint8_t sync_wire[] = { 0x02, 0x04 };
-    const uint8_t reinit_wire[] = { 0x02, 0x0c };
+    const uint8_t reg_wire[] = { 0x03, 0x01 };
+    const uint8_t reinit_wire[] = { 0x03, 0x0c };
     check_golden(&(protocol_message_t){ .type = PROTOCOL_REG_REQ },
                  reg_wire, sizeof(reg_wire));
-    check_golden(&(protocol_message_t){ .type = PROTOCOL_PTP_SYNC },
-                 ptp_sync_wire, sizeof(ptp_sync_wire));
-    check_golden(&(protocol_message_t){ .type = PROTOCOL_PTP_SYNC_DONE },
-                 sync_wire, sizeof(sync_wire));
     check_golden(&(protocol_message_t){ .type = PROTOCOL_REINIT },
                  reinit_wire, sizeof(reinit_wire));
 
@@ -136,11 +128,11 @@ static void test_golden(void)
         protocol_message_type_t type;
         uint8_t id;
     } acks[] = {
-        { PROTOCOL_REG_REQ, 0x01 }, { PROTOCOL_PTP_SYNC_DONE, 0x04 },
+        { PROTOCOL_REG_REQ, 0x01 },
         { PROTOCOL_START_TEST, 0x06 }, { PROTOCOL_TEST_DONE, 0x09 }
     };
     for (size_t i = 0; i < sizeof(acks) / sizeof(acks[0]); ++i) {
-        const uint8_t ack_wire[] = { 0x02, 0x02, acks[i].id };
+        const uint8_t ack_wire[] = { 0x03, 0x02, acks[i].id };
         check_golden(&(protocol_message_t){ .type = PROTOCOL_ACK,
                                             .body.acked_type = acks[i].type },
                      ack_wire, sizeof(ack_wire));
@@ -150,7 +142,7 @@ static void test_golden(void)
     check_golden(&data_message, data_wire, sizeof(data_wire));
     check_golden(&done_message, done_wire, sizeof(done_wire));
 
-    const uint8_t zero_done_wire[18] = { 0x02, 0x09 };
+    const uint8_t zero_done_wire[18] = { 0x03, 0x09 };
     check_golden(&(protocol_message_t){ .type = PROTOCOL_TEST_DONE,
                                         .body.test_done = { 0, 0 } },
                  zero_done_wire, sizeof(zero_done_wire));
@@ -160,9 +152,9 @@ static void test_rejected_ids(void)
 {
     protocol_message_t decoded;
     for (unsigned id = 0; id <= UINT8_MAX; ++id) {
-        uint8_t wire[18] = { 0x02, (uint8_t)id };
+        uint8_t wire[18] = { 0x03, (uint8_t)id };
         switch (id) {
-        case 0x01: case 0x02: case 0x03: case 0x04: case 0x06: case 0x08: case 0x09: case 0x0c:
+        case 0x01: case 0x02: case 0x06: case 0x08: case 0x09: case 0x0c:
             break;
         default:
             CHECK(!protocol_decode(wire, 2, &decoded));
@@ -171,7 +163,7 @@ static void test_rejected_ids(void)
             break;
         }
 
-        if (id != 0x01 && id != 0x04 && id != 0x06 && id != 0x09) {
+        if (id != 0x01 && id != 0x06 && id != 0x09) {
             wire[1] = 0x02;
             wire[2] = (uint8_t)id;
             CHECK(!protocol_decode(wire, 3, &decoded));
@@ -232,22 +224,22 @@ static void test_invalid_fields(void)
     check_decode_rejected(buffer, sizeof(data_wire));
 }
 
-static void test_signed_boundaries(void)
+static void test_unsigned_boundaries(void)
 {
     const struct {
-        int64_t value;
+        uint64_t value;
         uint8_t bytes[8];
     } timestamps[] = {
-        { INT64_MIN, { 0x80, 0, 0, 0, 0, 0, 0, 0 } },
-        { INT64_MAX, { 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
-        { -1,        { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
-        { 0,         { 0, 0, 0, 0, 0, 0, 0, 0 } }
+        { UINT64_C(0x8000000000000000), { 0x80, 0, 0, 0, 0, 0, 0, 0 } },
+        { UINT64_C(0x7fffffffffffffff), { 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
+        { UINT64_MAX, { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
+        { 0,          { 0, 0, 0, 0, 0, 0, 0, 0 } }
     };
     const uint8_t min_fields[] = { 0x00, 0x01, 0x00, 0x01, 0x00, 0x11 };
     const uint8_t max_fields[] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xe3 };
     for (size_t i = 0; i < sizeof(timestamps) / sizeof(timestamps[0]); ++i) {
-        uint8_t start[16] = { 0x02, 0x06 };
-        uint8_t data[17] = { 0x02, 0x08, 0, 0, 0xff, 0xff, 0xff, 0xff };
+        uint8_t start[16] = { 0x03, 0x06 };
+        uint8_t data[17] = { 0x03, 0x08, 0, 0, 0xff, 0xff, 0xff, 0xff };
         protocol_message_t message = {
             .type = PROTOCOL_START_TEST,
             .body.start_test = { timestamps[i].value, 1, 1, 17 }
@@ -314,7 +306,7 @@ int main(void)
     test_golden();
     test_rejected_ids();
     test_invalid_fields();
-    test_signed_boundaries();
+    test_unsigned_boundaries();
     test_max_payload();
     puts("codec tests passed");
     return EXIT_SUCCESS;

@@ -21,21 +21,11 @@ static uint64_t read_be(const uint8_t *buffer, size_t width)
     return value;
 }
 
-/* Decode a two's-complement timestamp without an out-of-range signed cast. */
-static int64_t read_i64(const uint8_t *buffer)
-{
-    uint64_t bits = read_be(buffer, 8);
-    if (bits <= INT64_MAX) {
-        return (int64_t)bits;
-    }
-    return -1 - (int64_t)(UINT64_MAX - bits);
-}
-
 /* Only reliable control messages can be acknowledged; the FSM checks direction and state. */
 static bool acked_type_valid(protocol_message_type_t type)
 {
-    return type == PROTOCOL_REG_REQ || type == PROTOCOL_PTP_SYNC_DONE ||
-           type == PROTOCOL_START_TEST || type == PROTOCOL_TEST_DONE;
+    return type == PROTOCOL_REG_REQ || type == PROTOCOL_START_TEST ||
+           type == PROTOCOL_TEST_DONE;
 }
 
 /* Return the wire size excluding TEST_DATA padding, or zero for an unsupported type. */
@@ -43,8 +33,6 @@ static size_t fixed_size(protocol_message_type_t type)
 {
     switch (type) {
     case PROTOCOL_REG_REQ:
-    case PROTOCOL_PTP_SYNC:
-    case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_REINIT:
         return PROTOCOL_HEADER_SIZE;
     case PROTOCOL_ACK:
@@ -93,7 +81,7 @@ size_t protocol_encode(const protocol_message_t *message, uint8_t *buffer,
         if (!protocol_start_test_valid(config)) {
             return 0;
         }
-        write_be(buffer + 2, 8, (uint64_t)config->start_time_ns);
+        write_be(buffer + 2, 8, config->start_tsf_us);
         write_be(buffer + 10, 2, config->duration_s);
         write_be(buffer + 12, 2, config->packet_rate_hz);
         write_be(buffer + 14, 2, config->packet_size_bytes);
@@ -107,7 +95,7 @@ size_t protocol_encode(const protocol_message_t *message, uint8_t *buffer,
         }
         write_be(buffer + 2, 2, data->length);
         write_be(buffer + 4, 4, data->seq_id);
-        write_be(buffer + 8, 8, (uint64_t)data->tx_timestamp_ns);
+        write_be(buffer + 8, 8, data->tx_tsf_us);
         buffer[16] = data->sta_tag;
         memset(buffer + size, 0, data->length);
         size += data->length;
@@ -123,8 +111,6 @@ size_t protocol_encode(const protocol_message_t *message, uint8_t *buffer,
         break;
     }
     case PROTOCOL_REG_REQ:
-    case PROTOCOL_PTP_SYNC:
-    case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_REINIT:
         break;
     }
@@ -161,7 +147,7 @@ bool protocol_decode(const uint8_t *buffer, size_t length,
         break;
     case PROTOCOL_START_TEST:
         decoded.body.start_test = (protocol_start_test_t){
-            .start_time_ns = read_i64(buffer + 2),
+            .start_tsf_us = read_be(buffer + 2, 8),
             .duration_s = (uint16_t)read_be(buffer + 10, 2),
             .packet_rate_hz = (uint16_t)read_be(buffer + 12, 2),
             .packet_size_bytes = (uint16_t)read_be(buffer + 14, 2)
@@ -183,7 +169,7 @@ bool protocol_decode(const uint8_t *buffer, size_t length,
         decoded.body.test_data = (protocol_test_data_t){
             .length = padding,
             .seq_id = (uint32_t)read_be(buffer + 4, 4),
-            .tx_timestamp_ns = read_i64(buffer + 8),
+            .tx_tsf_us = read_be(buffer + 8, 8),
             .sta_tag = buffer[16]
         };
         break;
@@ -198,8 +184,6 @@ bool protocol_decode(const uint8_t *buffer, size_t length,
         }
         break;
     case PROTOCOL_REG_REQ:
-    case PROTOCOL_PTP_SYNC:
-    case PROTOCOL_PTP_SYNC_DONE:
     case PROTOCOL_REINIT:
         break;
     }
